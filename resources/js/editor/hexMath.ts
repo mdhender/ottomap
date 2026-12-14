@@ -159,3 +159,80 @@ export function visibleOffsetRange(
 export function chunkKey(cx: number, cy: number): number {
   return cy * 65536 + cx
 }
+
+export function decodeChunkKey(key: number): { cx: number; cy: number } {
+  const cy = Math.floor(key / 65536)
+  const cx = key - cy * 65536
+  return { cx, cy }
+}
+
+export function axialDistance(a: AxialCoord, b: AxialCoord): number {
+  const dq = a.q - b.q
+  const dr = a.r - b.r
+  return (Math.abs(dq) + Math.abs(dq + dr) + Math.abs(dr)) / 2
+}
+
+/**
+ * Interpolates a continuous axial hex line from a to b (inclusive) using cube rounding,
+ * ensuring fast brush/pencil drags never skip hexes between pointer events.
+ */
+export function hexLine(a: AxialCoord, b: AxialCoord): AxialCoord[] {
+  const n = axialDistance(a, b)
+  if (n === 0) return [a]
+  const out: AxialCoord[] = []
+  const invN = 1 / n
+  for (let i = 0; i <= n; i++) {
+    const t = i * invN
+    // Tiny nudge avoids exact half-way ambiguity on hex edges.
+    const fq = a.q + (b.q - a.q) * t + 1e-6
+    const fr = a.r + (b.r - a.r) * t + 1e-6
+    out.push(cubeRound(fq, fr))
+  }
+  return out
+}
+
+/**
+ * Returns all valid map hexes within cube distance <= radius of (centerCol, centerRow),
+ * respecting map dimensions and optional X/Y wrapping.
+ * radius = 0 yields the single center hex; radius = 1 yields 7 hexes; radius = 2 yields 19, etc.
+ */
+export function hexDisk(
+  centerCol: number,
+  centerRow: number,
+  radius: number,
+  cols: number,
+  rows: number,
+  layout: OffsetLayout,
+  wrapX: boolean,
+  wrapY: boolean
+): OffsetCoord[] {
+  if (radius <= 0) {
+    if (centerCol < 0 || centerCol >= cols || centerRow < 0 || centerRow >= rows) {
+      return []
+    }
+    return [{ col: centerCol, row: centerRow }]
+  }
+
+  const center = offsetToAxial(centerCol, centerRow, layout)
+  const out: OffsetCoord[] = []
+
+  for (let dq = -radius; dq <= radius; dq++) {
+    const drMin = Math.max(-radius, -dq - radius)
+    const drMax = Math.min(radius, -dq + radius)
+    for (let dr = drMin; dr <= drMax; dr++) {
+      let { col, row } = axialToOffset(center.q + dq, center.r + dr, layout)
+      if (wrapX) {
+        col = ((col % cols) + cols) % cols
+      } else if (col < 0 || col >= cols) {
+        continue
+      }
+      if (wrapY) {
+        row = ((row % rows) + rows) % rows
+      } else if (row < 0 || row >= rows) {
+        continue
+      }
+      out.push({ col, row })
+    }
+  }
+  return out
+}

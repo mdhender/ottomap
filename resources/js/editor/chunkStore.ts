@@ -1,7 +1,17 @@
 import type { LayerPayload, StorageType } from '../types/map'
-import { CHUNK_AREA, CHUNK_SIZE, chunkKey } from './hexMath'
+import { CHUNK_AREA, CHUNK_SIZE, chunkKey, decodeChunkKey } from './hexMath'
 
 export type DenseArray = Float32Array | Int16Array | Uint16Array | Uint32Array | Uint8Array
+
+export function isDenseStorageType(storageType: StorageType): boolean {
+  return (
+    storageType === 'float32' ||
+    storageType === 'int16' ||
+    storageType === 'uint16' ||
+    storageType === 'uint32' ||
+    storageType === 'uint8'
+  )
+}
 
 function allocateArray(storageType: StorageType, defaultValue: number): DenseArray {
   let arr: DenseArray
@@ -69,6 +79,22 @@ export class ChunkStore {
     }
   }
 
+  registerLayer(layer: LayerPayload): void {
+    this.layersById.set(layer.id, layer)
+    if (!this.chunksByLayer.has(layer.id)) {
+      this.chunksByLayer.set(layer.id, new Map())
+    }
+    if (!this.dirtyByLayer.has(layer.id)) {
+      this.dirtyByLayer.set(layer.id, new Set())
+    }
+  }
+
+  removeLayer(layerId: number): void {
+    this.layersById.delete(layerId)
+    this.chunksByLayer.delete(layerId)
+    this.dirtyByLayer.delete(layerId)
+  }
+
   getChunk(layerId: number, cx: number, cy: number): DenseArray | undefined {
     return this.chunksByLayer.get(layerId)?.get(chunkKey(cx, cy))
   }
@@ -85,7 +111,7 @@ export class ChunkStore {
 
   setValue(layerId: number, col: number, row: number, value: number): { cx: number; cy: number } | null {
     const layer = this.layersById.get(layerId)
-    if (!layer) return null
+    if (!layer || !isDenseStorageType(layer.storage_type)) return null
     const cx = col >> 6
     const cy = row >> 6
     const key = chunkKey(cx, cy)
@@ -94,14 +120,108 @@ export class ChunkStore {
       map = new Map()
       this.chunksByLayer.set(layerId, map)
     }
+    const idx = ((row & 63) << 6) | (col & 63)
     let arr = map.get(key)
     if (!arr) {
+      if (value === layer.default_value) return null
       arr = allocateArray(layer.storage_type, layer.default_value)
       map.set(key, arr)
     }
-    arr[((row & 63) << 6) | (col & 63)] = value
-    this.dirtyByLayer.get(layerId)?.add(key)
+    if (arr[idx] === value) return null
+    arr[idx] = value
+    let dirty = this.dirtyByLayer.get(layerId)
+    if (!dirty) {
+      dirty = new Set()
+      this.dirtyByLayer.set(layerId, dirty)
+    }
+    dirty.add(key)
     return { cx, cy }
+  }
+
+  dirtyChunkCount(): number {
+    let total = 0
+    for (const s of this.dirtyByLayer.values()) {
+      total += s.size
+    }
+    return total
+  }
+
+  hasDirtyChunks(): boolean {
+    for (const s of this.dirtyByLayer.values()) {
+      if (s.size > 0) return true
+    }
+    return false
+  }
+
+  encodeDirtyLayerFrame(layerId: number): { frame: ArrayBuffer; keys: number[] } | null {
+    const dirty = this.dirtyByLayer.get(layerId)
+    const map = this.chunksByLayer.get(layerId)
+    if (!dirty || dirty.size === 0 || !map) return null
+
+    const records: { key: number; cx: number; cy: number; bytes: Uint8Array }[] = []
+    let totalBytes = 4 // uint32 count
+    for (const key of dirty) {
+      const arr = map.get(key)
+      if (!arr) continue
+      const { cx, cy } = decodeChunkKey(key)
+      const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
+      records.push({ key, cx, cy, bytes })
+      // cx(2) + cy(2) + enc(1) + dataLen(4) + data + lockLen(4)
+      totalBytes += 13 + bytes.byteLength
+    }
+    if (records.length === 0) return null
+
+    const frame = new ArrayBuffer(totalBytes)
+    const view = new DataView(frame)
+    const out = new Uint8Array(frame)
+    let offset = 0
+    view.setUint32(offset, records.length, true)
+    offset += 4
+
+    for (const rec of records) {
+      view.setUint16(offset, rec.cx, true)
+      offset += 2
+      view.setUint16(offset, rec.cy, true)
+      offset += 2
+      out[offset] = 0 // wireEncodingRaw
+      offset += 1
+      view.setUint32(offset, rec.bytes.byteLength, true)
+      offset += 4
+      out.set(rec.bytes, offset)
+      offset += rec.bytes.byteLength
+      view.setUint32(offset, 0, true) // lockLen = 0
+      offset += 4
+    }
+
+    return { frame, keys: records.map((r) => r.key) }
+  }
+
+  async saveDirtyChunks(slug: string): Promise<{ savedChunks: number; savedLayers: number }> {
+    let savedChunks = 0
+    let savedLayers = 0
+
+    for (const [layerId, dirty] of this.dirtyByLayer.entries()) {
+      if (dirty.size === 0) continue
+      const encoded = this.encodeDirtyLayerFrame(layerId)
+      if (!encoded) continue
+
+      const res = await fetch(`/api/maps/${slug}/layers/${layerId}/chunks`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: encoded.frame,
+      })
+      if (!res.ok) {
+        throw new Error(`Failed to save layer ${layerId} chunks (HTTP ${res.status})`)
+      }
+
+      for (const key of encoded.keys) {
+        dirty.delete(key)
+      }
+      savedChunks += encoded.keys.length
+      savedLayers++
+    }
+
+    return { savedChunks, savedLayers }
   }
 
   allocatedChunkCount(): number {
@@ -237,9 +357,18 @@ export class ChunkStore {
           }
         }
 
-        if (terrainMap && tArr) terrainMap.set(key, tArr)
-        if (coverMap && cArr) coverMap.set(key, cArr)
-        if (elevMap && eArr) elevMap.set(key, eArr)
+        if (terrainMap && tArr) {
+          terrainMap.set(key, tArr)
+          if (terrainLayer) this.dirtyByLayer.get(terrainLayer.id)?.add(key)
+        }
+        if (coverMap && cArr) {
+          coverMap.set(key, cArr)
+          if (landCoverLayer) this.dirtyByLayer.get(landCoverLayer.id)?.add(key)
+        }
+        if (elevMap && eArr) {
+          elevMap.set(key, eArr)
+          if (elevationLayer) this.dirtyByLayer.get(elevationLayer.id)?.add(key)
+        }
       }
     }
 

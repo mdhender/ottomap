@@ -153,3 +153,81 @@ func TestChunksLockMaskAndCompact(t *testing.T) {
 		t.Fatalf("expected WAL sidecar to be removed after Compact, stat err=%v", err)
 	}
 }
+
+func TestCustomLayersAndCategoriesCRUD(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom-layers.ottomap")
+	doc, err := Create(path, CreateOptions{Name: "Custom Test", Cols: 64, Rows: 64})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer doc.Close()
+
+	layer, cats, err := doc.CreateLayer(CreateLayerOptions{
+		Name:        "Magic Leylines",
+		Kind:        "data",
+		StorageType: "uint16",
+		Categories: []Category{
+			{Code: 0, Domain: "any", Label: "Dormant", ColorHex: "#27272a"},
+			{Code: 1, Domain: "any", Label: "Arcane Node", ColorHex: "#a855f7"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLayer: %v", err)
+	}
+	if layer.Slug != "magic_leylines" || len(cats) != 2 {
+		t.Fatalf("unexpected layer/cats: %+v / %+v", layer, cats)
+	}
+
+	added, err := doc.CreateCategory(layer.ID, Category{
+		Code:     -1,
+		Domain:   "terrestrial",
+		Label:    "Fey Nexus",
+		ColorHex: "#10b981",
+	})
+	if err != nil {
+		t.Fatalf("CreateCategory: %v", err)
+	}
+	if added.Code != 2 || added.Slug != "fey_nexus" {
+		t.Fatalf("unexpected added category: %+v", added)
+	}
+
+	updatedCat, err := doc.UpdateCategory(layer.ID, added.Code, Category{
+		Domain:   "any",
+		Label:    "Grand Nexus",
+		ColorHex: "#34d399",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCategory: %v", err)
+	}
+	if updatedCat.Label != "Grand Nexus" || updatedCat.ColorHex != "#34d399" {
+		t.Fatalf("unexpected updated category: %+v", updatedCat)
+	}
+
+	locked := true
+	newName := "Arcane Leylines"
+	updatedLayer, err := doc.UpdateLayer(layer.ID, UpdateLayerOptions{
+		Name:     &newName,
+		IsLocked: &locked,
+	})
+	if err != nil {
+		t.Fatalf("UpdateLayer: %v", err)
+	}
+	if updatedLayer.Name != "Arcane Leylines" || !updatedLayer.IsLocked {
+		t.Fatalf("unexpected updated layer: %+v", updatedLayer)
+	}
+
+	if err := doc.DeleteCategory(layer.ID, added.Code); err != nil {
+		t.Fatalf("DeleteCategory: %v", err)
+	}
+	remaining, err := doc.Categories(layer.ID)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining categories, got %d (err=%v)", len(remaining), err)
+	}
+
+	if err := doc.DeleteLayer(layer.ID); err != nil {
+		t.Fatalf("DeleteLayer: %v", err)
+	}
+	if _, err := doc.LayerByID(layer.ID); err == nil {
+		t.Fatal("expected deleted layer to return error")
+	}
+}

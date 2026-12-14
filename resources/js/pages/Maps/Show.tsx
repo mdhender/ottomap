@@ -1,5 +1,6 @@
 import { Head } from '@inertiajs/react'
 import {
+  ArrowDownTrayIcon,
   ArrowLeftIcon,
   BoltIcon,
   CursorArrowRaysIcon,
@@ -12,15 +13,20 @@ import {
   MagnifyingGlassPlusIcon,
   PaintBrushIcon,
   PencilIcon,
+  PencilSquareIcon,
+  PlusIcon,
   ScaleIcon,
   SparklesIcon,
   Squares2X2Icon,
   SwatchIcon,
+  TrashIcon,
   ViewfinderCircleIcon,
 } from '@heroicons/react/20/solid'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
-import { MapCanvas, type MapCanvasHandle } from '../../components/MapCanvas'
+import { CategoryDialog } from '../../components/CategoryDialog'
+import { MapCanvas, type EditorToolId, type MapCanvasHandle } from '../../components/MapCanvas'
+import { NewLayerDialog } from '../../components/NewLayerDialog'
 import { NewMapDialog } from '../../components/NewMapDialog'
 import { Badge } from '../../components/ui/badge'
 import {
@@ -34,8 +40,8 @@ import {
   DropdownShortcut,
 } from '../../components/ui/dropdown'
 import { Link } from '../../components/ui/link'
-import { ChunkStore } from '../../editor/chunkStore'
-import type { BenchmarkReport, FrameStats, HexPick } from '../../renderer/CanvasRenderer'
+import { ChunkStore, isDenseStorageType } from '../../editor/chunkStore'
+import type { BenchmarkReport, FrameStats, HexPick, RenderLayerSpec } from '../../renderer/CanvasRenderer'
 import type { LayerCategory, LayerPayload, MapMeta, MapView } from '../../types/map'
 
 interface ShowProps {
@@ -45,16 +51,40 @@ interface ShowProps {
   views: MapView[]
 }
 
-type ToolId = 'select' | 'pencil' | 'brush' | 'fill' | 'erase' | 'sample' | 'measure'
+const CORE_LAYER_SLUGS = new Set([
+  'elevation',
+  'terrain',
+  'biome',
+  'land_cover',
+  'natural_land_cover',
+  'land_cover_composition',
+  'land_use',
+  'temperature',
+  'precipitation',
+  'soil_fertility',
+  'local_relief',
+  'slope',
+  'hillshade',
+  'coastal_proximity',
+  'drainage_dir',
+  'flow_accum',
+  'drainage_basin',
+])
 
-const TOOLS: { id: ToolId; label: string; key: string; icon: typeof PencilIcon }[] = [
+const TOOLS: {
+  id: EditorToolId
+  label: string
+  key: string
+  icon: typeof PencilIcon
+  disabled?: boolean
+}[] = [
   { id: 'select', label: 'Select', key: 'V', icon: CursorArrowRaysIcon },
   { id: 'pencil', label: 'Pencil', key: 'P', icon: PencilIcon },
   { id: 'brush', label: 'Brush', key: 'B', icon: PaintBrushIcon },
-  { id: 'fill', label: 'Flood Fill', key: 'G', icon: SwatchIcon },
   { id: 'erase', label: 'Eraser', key: 'E', icon: Squares2X2Icon },
   { id: 'sample', label: 'Eyedropper', key: 'I', icon: EyeDropperIcon },
-  { id: 'measure', label: 'Measure', key: 'M', icon: ScaleIcon },
+  { id: 'fill', label: 'Flood Fill', key: 'G', icon: SwatchIcon, disabled: true },
+  { id: 'measure', label: 'Measure', key: 'M', icon: ScaleIcon, disabled: true },
 ]
 
 function parseViewVisible(view: MapView | undefined): Set<string> {
@@ -77,19 +107,61 @@ function formatLayerValue(layer: LayerPayload, rawValue: number): string {
   return layer.unit ? `${formatted} ${layer.unit}` : formatted
 }
 
-export default function Show({ slug, meta, layers, views }: ShowProps) {
+function defaultPaintValue(layer: LayerPayload, meta: MapMeta): number {
+  if (layer.slug === 'terrain') {
+    const nonDefault = layer.categories.find((c) => c.code !== meta.default_terrain)
+    return nonDefault ? nonDefault.code : meta.default_terrain
+  }
+  if (layer.categories.length > 0) {
+    const nonDefault = layer.categories.find((c) => c.code !== layer.default_value)
+    return nonDefault ? nonDefault.code : layer.categories[0].code
+  }
+  return layer.default_value
+}
+
+function numericRangeForLayer(layer: LayerPayload): { min: number; max: number; step: number; presets?: number[] } {
+  if (layer.slug === 'elevation') {
+    return { min: -4000, max: 5000, step: 50, presets: [-500, -10, 100, 450, 900, 1500, 2200] }
+  }
+  if (layer.slug === 'temperature') {
+    return { min: -300, max: 450, step: 10, presets: [-100, 0, 100, 150, 250, 350] }
+  }
+  if (layer.slug === 'precipitation') {
+    return { min: 0, max: 3000, step: 50, presets: [100, 400, 800, 1500, 2400] }
+  }
+  if (layer.unit === '%' || layer.storage_type === 'uint8') {
+    return { min: 0, max: 100, step: 5, presets: [0, 25, 50, 75, 100] }
+  }
+  return { min: -1000, max: 1000, step: 10 }
+}
+
+export default function Show({ slug, meta, layers: initialLayers, views }: ShowProps) {
   const defaultView = views.find((v) => v.is_default) ?? views[0]
+  const [layers, setLayers] = useState<LayerPayload[]>(initialLayers)
   const [activeViewSlug, setActiveViewSlug] = useState(defaultView?.slug ?? 'player')
-  const [visibleLayers, setVisibleLayers] = useState<Set<string>>(() => parseViewVisible(defaultView))
+  const [visibleLayers, setVisibleLayers] = useState<Set<string>>(() => {
+    const set = parseViewVisible(defaultView)
+    set.add('terrain')
+    return set
+  })
   const [layerOpacity, setLayerOpacity] = useState<Record<string, number>>({})
   const [activeLayerSlug, setActiveLayerSlug] = useState<string>(
-    layers.find((l) => l.slug === 'terrain')?.slug ?? layers[0]?.slug ?? ''
+    initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
   )
-  const [activeTool, setActiveTool] = useState<ToolId>('select')
+  const [activeTool, setActiveTool] = useState<EditorToolId>('brush')
   const [brushRadius, setBrushRadius] = useState(2)
-  const [selectedCategoryCode, setSelectedCategoryCode] = useState<number>(meta.default_terrain)
+  const [paintValues, setPaintValues] = useState<Record<number, number>>(() => {
+    const init: Record<number, number> = {}
+    for (const l of initialLayers) {
+      init[l.id] = defaultPaintValue(l, meta)
+    }
+    return init
+  })
   const [showOutlines, setShowOutlines] = useState(true)
   const [newMapOpen, setNewMapOpen] = useState(false)
+  const [newLayerOpen, setNewLayerOpen] = useState(false)
+  const [categoryDialogOpen, setCategoryDialogOpen] = useState(false)
+  const [editingCategory, setEditingCategory] = useState<LayerCategory | null>(null)
 
   const [hoveredHex, setHoveredHex] = useState<HexPick | null>(null)
   const [selectedHex, setSelectedHex] = useState<HexPick | null>(null)
@@ -104,10 +176,25 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
   const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkReport | null>(null)
   const [benchmarkCopied, setBenchmarkCopied] = useState(false)
   const [dataRevision, setDataRevision] = useState(0)
+  const [dirtyChunkCount, setDirtyChunkCount] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [statusNotice, setStatusNotice] = useState<string | null>(null)
 
   const canvasRef = useRef<MapCanvasHandle>(null)
+  const noticeTimerRef = useRef<number | null>(null)
 
-  const store = useMemo(() => new ChunkStore(meta.cols, meta.rows, layers), [meta.cols, meta.rows, layers])
+  const showNotice = useCallback((message: string) => {
+    setStatusNotice(message)
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current)
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setStatusNotice(null)
+    }, 2800)
+  }, [])
+
+  // Stable ChunkStore per map document so dynamic layer edits never wipe unsaved chunks.
+  const store = useMemo(() => new ChunkStore(meta.cols, meta.rows, initialLayers), [slug, meta.cols, meta.rows])
 
   const activeLayer = useMemo(
     () => layers.find((l) => l.slug === activeLayerSlug) ?? layers[0],
@@ -118,24 +205,134 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
   const terrainLayer = useMemo(() => layers.find((l) => l.slug === 'terrain'), [layers])
   const landCoverLayer = useMemo(() => layers.find((l) => l.slug === 'land_cover'), [layers])
 
+  const activePaintValue = activeLayer
+    ? (paintValues[activeLayer.id] ?? defaultPaintValue(activeLayer, meta))
+    : 0
+
+  const setActivePaintValue = useCallback(
+    (value: number) => {
+      if (!activeLayer) return
+      setPaintValues((prev) => ({ ...prev, [activeLayer.id]: value }))
+    },
+    [activeLayer]
+  )
+
+  // Load all persisted dense layers in parallel on map open so Hex Inspector and painting have full data.
   useEffect(() => {
     let cancelled = false
-    async function loadInitialChunks() {
-      const toLoad = [terrainLayer, landCoverLayer, elevationLayer].filter((l): l is LayerPayload => Boolean(l))
-      let loadedCount = 0
-      for (const layer of toLoad) {
-        loadedCount += await store.loadLayer(slug, layer)
-      }
-      if (!cancelled && loadedCount > 0) {
+    async function loadAllDenseLayers() {
+      const dense = initialLayers.filter((l) => isDenseStorageType(l.storage_type))
+      const counts = await Promise.all(dense.map((layer) => store.loadLayer(slug, layer)))
+      const total = counts.reduce((a, b) => a + b, 0)
+      if (!cancelled && total > 0) {
         canvasRef.current?.invalidateAllTiles()
         setDataRevision((r) => r + 1)
       }
     }
-    void loadInitialChunks()
+    void loadAllDenseLayers()
     return () => {
       cancelled = true
     }
-  }, [slug, store, terrainLayer, landCoverLayer, elevationLayer])
+  }, [slug, store, initialLayers])
+
+  // Build ordered render stack: visible dense layers, with the active layer on top when visible.
+  const renderLayers: RenderLayerSpec[] = useMemo(() => {
+    const visibleDense = layers.filter((l) => isDenseStorageType(l.storage_type) && visibleLayers.has(l.slug))
+    const others = visibleDense.filter((l) => l.id !== activeLayer?.id)
+    const ordered =
+      activeLayer && isDenseStorageType(activeLayer.storage_type) && visibleLayers.has(activeLayer.slug)
+        ? [...others, activeLayer]
+        : others
+
+    if (ordered.length === 0 && activeLayer && isDenseStorageType(activeLayer.storage_type)) {
+      return [{ layer: activeLayer, opacity: 1 }]
+    }
+
+    return ordered.map((layer) => ({
+      layer,
+      opacity: (layerOpacity[layer.slug] ?? 100) / 100,
+    }))
+  }, [layers, visibleLayers, activeLayer, layerOpacity])
+
+  const handleSave = useCallback(async () => {
+    if (saving || !store.hasDirtyChunks()) return
+    setSaving(true)
+    try {
+      const { savedChunks, savedLayers } = await store.saveDirtyChunks(slug)
+      setDirtyChunkCount(store.dirtyChunkCount())
+      showNotice(`Saved ${savedChunks} chunk${savedChunks === 1 ? '' : 's'} across ${savedLayers} layer${savedLayers === 1 ? '' : 's'}`)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Save failed')
+    } finally {
+      setSaving(false)
+    }
+  }, [saving, store, slug, showNotice])
+
+  const handleCompact = useCallback(async () => {
+    try {
+      if (store.hasDirtyChunks()) {
+        await handleSave()
+      }
+      const res = await fetch(`/api/maps/${slug}/compact`, { method: 'POST' })
+      if (!res.ok) throw new Error(`Compact failed (HTTP ${res.status})`)
+      const body = (await res.json()) as { file_bytes?: number }
+      const kb = body.file_bytes ? `${Math.max(1, Math.round(body.file_bytes / 1024))} KB` : 'done'
+      showNotice(`Compacted ${slug}.ottomap (${kb})`)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Compact failed')
+    }
+  }, [store, handleSave, slug, showNotice])
+
+  // Warn before closing tab with unsaved dirty chunks.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (store.hasDirtyChunks()) {
+        e.preventDefault()
+      }
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [store])
+
+  // Keyboard shortcuts for tools, brush size, and save.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void handleSave()
+        return
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) {
+        return
+      }
+      switch (e.key.toLowerCase()) {
+        case 'v':
+          setActiveTool('select')
+          break
+        case 'p':
+          setActiveTool('pencil')
+          break
+        case 'b':
+          setActiveTool('brush')
+          break
+        case 'e':
+          setActiveTool('erase')
+          break
+        case 'i':
+          setActiveTool('sample')
+          break
+        case '[':
+          setBrushRadius((r) => Math.max(1, r - 1))
+          break
+        case ']':
+          setBrushRadius((r) => Math.min(12, r + 1))
+          break
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [handleSave])
 
   const dataLayers = useMemo(() => layers.filter((l) => l.kind === 'data'), [layers])
   const derivedLayers = useMemo(() => layers.filter((l) => l.kind === 'derived'), [layers])
@@ -155,6 +352,16 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
     setVisibleLayers(parseViewVisible(view))
   }
 
+  function selectLayer(layerSlug: string) {
+    setActiveLayerSlug(layerSlug)
+    setVisibleLayers((prev) => {
+      if (prev.has(layerSlug)) return prev
+      const next = new Set(prev)
+      next.add(layerSlug)
+      return next
+    })
+  }
+
   function toggleLayerVisibility(layerSlug: string) {
     setVisibleLayers((prev) => {
       const next = new Set(prev)
@@ -167,9 +374,90 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
     })
   }
 
+  async function toggleLayerLock(layer: LayerPayload) {
+    const nextLocked = !layer.is_locked
+    try {
+      const res = await fetch(`/api/maps/${slug}/layers/${layer.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_locked: nextLocked }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      setLayers((prev) => prev.map((l) => (l.id === layer.id ? { ...l, is_locked: nextLocked } : l)))
+      showNotice(`${layer.name} ${nextLocked ? 'locked' : 'unlocked'}`)
+    } catch {
+      showNotice(`Failed to update lock for ${layer.name}`)
+    }
+  }
+
+  async function deleteCustomLayer(layer: LayerPayload) {
+    if (CORE_LAYER_SLUGS.has(layer.slug)) return
+    if (!window.confirm(`Delete custom layer "${layer.name}" and all of its painted data?`)) return
+    try {
+      const res = await fetch(`/api/maps/${slug}/layers/${layer.id}`, { method: 'DELETE' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      store.removeLayer(layer.id)
+      canvasRef.current?.invalidateLayer(layer.id)
+      setLayers((prev) => prev.filter((l) => l.id !== layer.id))
+      if (activeLayerSlug === layer.slug) {
+        setActiveLayerSlug('terrain')
+      }
+      setDirtyChunkCount(store.dirtyChunkCount())
+      showNotice(`Deleted layer "${layer.name}"`)
+    } catch {
+      showNotice(`Failed to delete ${layer.name}`)
+    }
+  }
+
+  function handleLayerCreated(created: LayerPayload) {
+    store.registerLayer(created)
+    setLayers((prev) => [...prev, created])
+    setPaintValues((prev) => ({ ...prev, [created.id]: defaultPaintValue(created, meta) }))
+    setActiveLayerSlug(created.slug)
+    setVisibleLayers((prev) => new Set(prev).add(created.slug))
+    showNotice(`Created layer "${created.name}"`)
+  }
+
+  function handleCategorySaved(saved: LayerCategory, isNew: boolean) {
+    if (!activeLayer) return
+    const layerId = activeLayer.id
+    setLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId) return l
+        const nextCats = isNew
+          ? [...l.categories, saved].sort((a, b) => a.code - b.code)
+          : l.categories.map((c) => (c.code === saved.code ? saved : c))
+        const updated = { ...l, categories: nextCats }
+        store.registerLayer(updated)
+        return updated
+      })
+    )
+    if (isNew) {
+      setActivePaintValue(saved.code)
+    }
+    window.setTimeout(() => canvasRef.current?.refreshPalettes(), 0)
+    showNotice(isNew ? `Added category "${saved.label}"` : `Updated "${saved.label}"`)
+  }
+
+  function handleCategoryDeleted(code: number) {
+    if (!activeLayer) return
+    const layerId = activeLayer.id
+    setLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId) return l
+        const updated = { ...l, categories: l.categories.filter((c) => c.code !== code) }
+        store.registerLayer(updated)
+        return updated
+      })
+    )
+    window.setTimeout(() => canvasRef.current?.refreshPalettes(), 0)
+    showNotice('Deleted category')
+  }
+
   function handleSeedSynthetic() {
     store.seedSyntheticWorld(terrainLayer, landCoverLayer, elevationLayer)
     canvasRef.current?.invalidateAllTiles()
+    setDirtyChunkCount(store.dirtyChunkCount())
     setDataRevision((r) => r + 1)
   }
 
@@ -180,6 +468,7 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
     try {
       const seedMs = store.seedSyntheticWorld(terrainLayer, landCoverLayer, elevationLayer)
       canvasRef.current.invalidateAllTiles()
+      setDirtyChunkCount(store.dirtyChunkCount())
       setDataRevision((r) => r + 1)
       const report = await canvasRef.current.runBenchmark(seedMs)
       setBenchmarkReport(report)
@@ -188,10 +477,50 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
     }
   }
 
+  const handleStrokeEnd = useCallback(
+    (paintedHexes: number) => {
+      setDirtyChunkCount(store.dirtyChunkCount())
+      setDataRevision((r) => r + 1)
+      if (paintedHexes >= 100) {
+        showNotice(`Painted ${paintedHexes.toLocaleString()} hexes (in memory)`)
+      }
+    },
+    [store, showNotice]
+  )
+
+  const handleSample = useCallback(
+    (value: number) => {
+      if (!activeLayer) return
+      setActivePaintValue(value)
+      showNotice(`Sampled ${activeLayer.name}: ${formatLayerValue(activeLayer, value)}`)
+    },
+    [activeLayer, setActivePaintValue, showNotice]
+  )
+
+  const handleLockedAttempt = useCallback(() => {
+    if (!activeLayer) return
+    if (activeLayer.is_locked) {
+      showNotice(`${activeLayer.name} is locked — unlock it in the Layers panel to paint`)
+    } else {
+      showNotice(`${activeLayer.name} (${activeLayer.storage_type}) cannot be painted with a brush`)
+    }
+  }, [activeLayer, showNotice])
+
   const hoveredElevation = useMemo(() => {
     if (!hoveredHex || !elevationLayer) return meta.default_elevation
     return store.getValue(elevationLayer.id, hoveredHex.col, hoveredHex.row)
   }, [hoveredHex, elevationLayer, store, meta.default_elevation, dataRevision])
+
+  const hoveredActiveLabel = useMemo(() => {
+    if (!hoveredHex || !activeLayer || !isDenseStorageType(activeLayer.storage_type)) return '—'
+    const val = store.getValue(activeLayer.id, hoveredHex.col, hoveredHex.row)
+    return formatLayerValue(activeLayer, val)
+  }, [hoveredHex, activeLayer, store, dataRevision])
+
+  const canManageCategories =
+    Boolean(activeLayer) &&
+    (activeLayer.storage_type === 'uint16' || activeLayer.storage_type === 'uint8') &&
+    (activeLayer.categories.length > 0 || activeLayer.slug === 'terrain' || activeLayer.slug === 'land_cover')
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 select-none">
@@ -220,7 +549,11 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
               </DropdownItem>
               <DropdownItem href="/">Open Map…</DropdownItem>
               <DropdownDivider />
-              <DropdownItem disabled>Compact .ottomap</DropdownItem>
+              <DropdownItem disabled={dirtyChunkCount === 0 || saving} onClick={() => void handleSave()}>
+                Save Changes
+                <DropdownShortcut keys="⌘S" />
+              </DropdownItem>
+              <DropdownItem onClick={() => void handleCompact()}>Compact .ottomap</DropdownItem>
             </DropdownMenu>
           </Dropdown>
 
@@ -266,6 +599,25 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
 
           <Dropdown>
             <DropdownButton plain className="px-2 py-1 text-xs font-normal text-zinc-300">
+              Map
+            </DropdownButton>
+            <DropdownMenu anchor="bottom start">
+              <DropdownItem onClick={() => setNewLayerOpen(true)}>New Custom Layer…</DropdownItem>
+              {canManageCategories && (
+                <DropdownItem
+                  onClick={() => {
+                    setEditingCategory(null)
+                    setCategoryDialogOpen(true)
+                  }}
+                >
+                  Add Category to {activeLayer?.name}…
+                </DropdownItem>
+              )}
+            </DropdownMenu>
+          </Dropdown>
+
+          <Dropdown>
+            <DropdownButton plain className="px-2 py-1 text-xs font-normal text-zinc-300">
               Generate
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
@@ -306,9 +658,10 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
               <button
                 key={tool.id}
                 type="button"
+                disabled={tool.disabled}
                 onClick={() => setActiveTool(tool.id)}
-                title={`${tool.label} (${tool.key})`}
-                className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                title={tool.disabled ? `${tool.label} (Coming in Milestone 5)` : `${tool.label} (${tool.key})`}
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition disabled:cursor-not-allowed disabled:opacity-35 ${
                   active
                     ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40'
                     : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
@@ -320,7 +673,7 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
             )
           })}
 
-          {activeTool === 'brush' && (
+          {(activeTool === 'brush' || activeTool === 'erase') && (
             <div className="ml-2 flex items-center gap-2 border-l border-zinc-800 pl-3 text-zinc-400">
               <span>Radius</span>
               <input
@@ -337,6 +690,23 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={dirtyChunkCount === 0 || saving}
+            onClick={() => void handleSave()}
+            className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium transition ${
+              dirtyChunkCount > 0
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                : 'bg-zinc-800/60 text-zinc-500'
+            } disabled:cursor-not-allowed`}
+            title="Save dirty chunks to SQLite (⌘S)"
+          >
+            <ArrowDownTrayIcon className="size-3.5" />
+            <span>{saving ? 'Saving…' : dirtyChunkCount > 0 ? `Save (${dirtyChunkCount})` : 'Saved'}</span>
+          </button>
+
+          <div className="mx-1 h-4 w-px bg-zinc-800" />
+
           <button
             type="button"
             onClick={() => canvasRef.current?.zoomBy(1 / 1.35)}
@@ -423,9 +793,22 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                   activeSlug={activeLayerSlug}
                   visibleLayers={visibleLayers}
                   layerOpacity={layerOpacity}
-                  onSelect={setActiveLayerSlug}
+                  onSelect={selectLayer}
                   onToggleVisible={toggleLayerVisibility}
+                  onToggleLock={(l) => void toggleLayerLock(l)}
+                  onDelete={(l) => void deleteCustomLayer(l)}
                   onOpacityChange={(s, val) => setLayerOpacity((p) => ({ ...p, [s]: val }))}
+                  headerAction={
+                    <button
+                      type="button"
+                      onClick={() => setNewLayerOpen(true)}
+                      className="inline-flex items-center gap-0.5 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                      title="Add custom data layer"
+                    >
+                      <PlusIcon className="size-3" />
+                      <span>New</span>
+                    </button>
+                  }
                 />
 
                 <div className="mt-4">
@@ -435,8 +818,9 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                     activeSlug={activeLayerSlug}
                     visibleLayers={visibleLayers}
                     layerOpacity={layerOpacity}
-                    onSelect={setActiveLayerSlug}
+                    onSelect={selectLayer}
                     onToggleVisible={toggleLayerVisibility}
+                    onToggleLock={(l) => void toggleLayerLock(l)}
                     onOpacityChange={(s, val) => setLayerOpacity((p) => ({ ...p, [s]: val }))}
                   />
                 </div>
@@ -449,16 +833,25 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
           {/* Center Panel: Live Canvas 2D Map Viewport */}
           <Panel defaultSize="60%" minSize="30%">
             <main className="relative h-full w-full bg-zinc-950">
-              <MapCanvas
-                ref={canvasRef}
-                meta={meta}
-                store={store}
-                activeLayer={activeLayer}
-                showOutlines={showOutlines}
-                onHover={setHoveredHex}
-                onSelect={setSelectedHex}
-                onStats={setFrameStats}
-              />
+              {activeLayer && (
+                <MapCanvas
+                  ref={canvasRef}
+                  meta={meta}
+                  store={store}
+                  activeLayer={activeLayer}
+                  renderLayers={renderLayers}
+                  activeTool={activeTool}
+                  brushRadius={brushRadius}
+                  paintValue={activePaintValue}
+                  showOutlines={showOutlines}
+                  onHover={setHoveredHex}
+                  onSelect={setSelectedHex}
+                  onSample={handleSample}
+                  onStrokeEnd={handleStrokeEnd}
+                  onLockedAttempt={handleLockedAttempt}
+                  onStats={setFrameStats}
+                />
+              )}
 
               {/* Subtle performance HUD */}
               <div className="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-2 rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] text-zinc-300 backdrop-blur-xs">
@@ -470,6 +863,13 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                 <span className="text-zinc-600">·</span>
                 <span>{frameStats.visibleHexes.toLocaleString()} hexes</span>
               </div>
+
+              {/* Transient status notice */}
+              {statusNotice && (
+                <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-md border border-zinc-700 bg-zinc-900/95 px-3 py-1.5 text-xs text-zinc-100 shadow-lg backdrop-blur-xs">
+                  {statusNotice}
+                </div>
+              )}
 
               {/* Benchmark Results Overlay */}
               {benchmarkReport && (
@@ -532,11 +932,27 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
             <aside className="flex h-full flex-col border-l border-zinc-800 bg-zinc-900/60">
               {/* Editing Palette */}
               <div className="flex min-h-0 flex-1 flex-col border-b border-zinc-800 p-2.5">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
                     Palette · {activeLayer?.name}
                   </span>
-                  <span className="font-mono text-[10px] text-zinc-500">{activeLayer?.storage_type}</span>
+                  <div className="flex items-center gap-1.5">
+                    {canManageCategories && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCategory(null)
+                          setCategoryDialogOpen(true)
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                        title="Add custom category"
+                      >
+                        <PlusIcon className="size-3" />
+                        <span>Add</span>
+                      </button>
+                    )}
+                    <span className="font-mono text-[10px] text-zinc-500">{activeLayer?.storage_type}</span>
+                  </div>
                 </div>
 
                 {activeLayer && activeLayer.categories.length > 0 ? (
@@ -548,38 +964,55 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                         </div>
                         <div className="grid grid-cols-1 gap-1">
                           {cats.map((cat) => {
-                            const selected = selectedCategoryCode === cat.code
+                            const selected = activePaintValue === cat.code
                             return (
-                              <button
+                              <div
                                 key={cat.code}
-                                type="button"
-                                onClick={() => setSelectedCategoryCode(cat.code)}
-                                className={`flex items-center gap-2 rounded px-2 py-1 text-left text-xs transition ${
+                                className={`group flex items-center gap-1 rounded pr-1 transition ${
                                   selected
                                     ? 'bg-sky-500/20 text-white ring-1 ring-sky-500/50'
                                     : 'text-zinc-300 hover:bg-zinc-800'
                                 }`}
                               >
-                                <span
-                                  className="size-3.5 shrink-0 rounded-xs border border-white/15"
-                                  style={{ backgroundColor: cat.color_hex }}
-                                />
-                                <span className="truncate">{cat.label}</span>
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setActivePaintValue(cat.code)}
+                                  className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs"
+                                >
+                                  <span
+                                    className="size-3.5 shrink-0 rounded-xs border border-white/15"
+                                    style={{ backgroundColor: cat.color_hex }}
+                                  />
+                                  <span className="truncate">{cat.label}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCategory(cat)
+                                    setCategoryDialogOpen(true)
+                                  }}
+                                  className="rounded p-1 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:text-zinc-200"
+                                  title={`Edit ${cat.label}`}
+                                >
+                                  <PencilSquareIcon className="size-3.5" />
+                                </button>
+                              </div>
                             )
                           })}
                         </div>
                       </div>
                     ))}
                   </div>
+                ) : activeLayer && isDenseStorageType(activeLayer.storage_type) ? (
+                  <NumericPaintControl
+                    layer={activeLayer}
+                    value={activePaintValue}
+                    onChange={setActivePaintValue}
+                  />
                 ) : (
                   <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs text-zinc-400">
                     <div>
-                      Numeric / continuous layer ({activeLayer?.unit || activeLayer?.storage_type}).
-                    </div>
-                    <div className="mt-1 font-mono text-[11px] text-zinc-500">
-                      Default: {activeLayer?.default_value}
-                      {activeLayer?.unit ? ` ${activeLayer.unit}` : ''}
+                      Non-grid layer ({activeLayer?.storage_type}). Brush painting applies to dense grid layers.
                     </div>
                   </div>
                 )}
@@ -592,7 +1025,7 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                     Hex Inspector
                   </span>
                   <span className="font-mono text-[10px] text-sky-400">
-                    {selectedHex ? `(${selectedHex.col}, ${selectedHex.row})` : 'Click a hex'}
+                    {selectedHex ? `(${selectedHex.col}, ${selectedHex.row})` : 'Click a hex (V)'}
                   </span>
                 </div>
 
@@ -606,17 +1039,34 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                     </div>
                   )}
                   {layers.map((l) => {
-                    const val = selectedHex
-                      ? store.getValue(l.id, selectedHex.col, selectedHex.row)
-                      : l.default_value
+                    const val =
+                      selectedHex && isDenseStorageType(l.storage_type)
+                        ? store.getValue(l.id, selectedHex.col, selectedHex.row)
+                        : l.default_value
+                    const cat = l.categories.length > 0 ? l.categories.find((c) => c.code === val) : undefined
+                    const isActive = l.slug === activeLayerSlug
                     return (
-                      <div
+                      <button
                         key={l.slug}
-                        className="flex items-center justify-between rounded bg-zinc-950/50 px-2 py-1 text-[11px]"
+                        type="button"
+                        onClick={() => selectLayer(l.slug)}
+                        className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition ${
+                          isActive
+                            ? 'bg-sky-500/15 text-white ring-1 ring-sky-500/30'
+                            : 'bg-zinc-950/50 hover:bg-zinc-800/70'
+                        }`}
                       >
                         <span className="truncate text-zinc-400">{l.name}</span>
-                        <span className="font-mono text-zinc-200">{formatLayerValue(l, val)}</span>
-                      </div>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-zinc-200">
+                          {cat && (
+                            <span
+                              className="size-2.5 rounded-xs border border-white/15"
+                              style={{ backgroundColor: cat.color_hex }}
+                            />
+                          )}
+                          <span>{formatLayerValue(l, val)}</span>
+                        </span>
+                      </button>
                     )
                   })}
                 </div>
@@ -629,11 +1079,10 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
       {/* Bottom Status Bar */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 font-mono text-[11px] text-zinc-400">
         <div className="flex items-center gap-4">
+          <span>Axial: {hoveredHex ? `${hoveredHex.q}, ${hoveredHex.r}` : '—'}</span>
+          <span>Offset: {hoveredHex ? `${hoveredHex.col}, ${hoveredHex.row}` : '—'}</span>
           <span>
-            Axial: {hoveredHex ? `${hoveredHex.q}, ${hoveredHex.r}` : '—'}
-          </span>
-          <span>
-            Offset: {hoveredHex ? `${hoveredHex.col}, ${hoveredHex.row}` : '—'}
+            {activeLayer?.name}: <span className="text-zinc-200">{hoveredActiveLabel}</span>
           </span>
           <span>Elev: {Math.round(hoveredElevation)} m</span>
           <span>
@@ -641,13 +1090,99 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
           </span>
         </div>
         <div className="flex items-center gap-4">
+          <span>Space+Drag to pan</span>
           <span>Scale: {((meta.apothem_meters * 2) / 1000).toFixed(1)} km</span>
           <span>Zoom: {frameStats.zoomPercent}%</span>
-          <span className="text-emerald-400">SQLite Ready</span>
+          {saving ? (
+            <span className="text-sky-400">Saving…</span>
+          ) : dirtyChunkCount > 0 ? (
+            <span className="text-amber-400">
+              {dirtyChunkCount} unsaved chunk{dirtyChunkCount === 1 ? '' : 's'}
+            </span>
+          ) : (
+            <span className="text-emerald-400">Saved</span>
+          )}
         </div>
       </footer>
 
       <NewMapDialog open={newMapOpen} onClose={() => setNewMapOpen(false)} />
+      <NewLayerDialog
+        slug={slug}
+        open={newLayerOpen}
+        onClose={() => setNewLayerOpen(false)}
+        onCreated={handleLayerCreated}
+      />
+      {activeLayer && (
+        <CategoryDialog
+          slug={slug}
+          layer={activeLayer}
+          editing={editingCategory}
+          open={categoryDialogOpen}
+          onClose={() => setCategoryDialogOpen(false)}
+          onSaved={handleCategorySaved}
+          onDeleted={handleCategoryDeleted}
+        />
+      )}
+    </div>
+  )
+}
+
+interface NumericPaintControlProps {
+  layer: LayerPayload
+  value: number
+  onChange: (value: number) => void
+}
+
+function NumericPaintControl({ layer, value, onChange }: NumericPaintControlProps) {
+  const cfg = numericRangeForLayer(layer)
+  return (
+    <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
+      <div className="flex items-center justify-between">
+        <span className="text-zinc-400">Paint value</span>
+        <span className="font-mono text-zinc-100">{formatLayerValue(layer, value)}</span>
+      </div>
+
+      <input
+        type="range"
+        min={cfg.min}
+        max={cfg.max}
+        step={cfg.step}
+        value={Math.max(cfg.min, Math.min(cfg.max, value))}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="h-1.5 w-full accent-sky-400"
+      />
+
+      <div className="flex items-center gap-2">
+        <input
+          type="number"
+          step={cfg.step}
+          value={value}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+        />
+        {layer.unit && <span className="shrink-0 font-mono text-zinc-500">{layer.unit}</span>}
+      </div>
+
+      {cfg.presets && (
+        <div className="flex flex-wrap gap-1 pt-1">
+          {cfg.presets.map((p) => (
+            <button
+              key={p}
+              type="button"
+              onClick={() => onChange(p)}
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
+                value === p ? 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-500/40' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+              }`}
+            >
+              {formatLayerValue(layer, p)}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="font-mono text-[10px] text-zinc-500">
+        Eraser resets to default ({formatLayerValue(layer, layer.default_value)})
+      </div>
     </div>
   )
 }
@@ -658,8 +1193,11 @@ interface LayerGroupProps {
   activeSlug: string
   visibleLayers: Set<string>
   layerOpacity: Record<string, number>
+  headerAction?: React.ReactNode
   onSelect: (slug: string) => void
   onToggleVisible: (slug: string) => void
+  onToggleLock: (layer: LayerPayload) => void
+  onDelete?: (layer: LayerPayload) => void
   onOpacityChange: (slug: string, opacity: number) => void
 }
 
@@ -669,23 +1207,30 @@ function LayerGroup({
   activeSlug,
   visibleLayers,
   layerOpacity,
+  headerAction,
   onSelect,
   onToggleVisible,
+  onToggleLock,
+  onDelete,
   onOpacityChange,
 }: LayerGroupProps) {
   return (
     <div>
-      <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">{title}</div>
+      <div className="mb-1.5 flex items-center justify-between">
+        <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">{title}</span>
+        {headerAction}
+      </div>
       <div className="space-y-1">
         {layers.map((layer) => {
           const active = layer.slug === activeSlug
           const visible = visibleLayers.has(layer.slug)
           const opacity = layerOpacity[layer.slug] ?? 100
+          const isCustom = !CORE_LAYER_SLUGS.has(layer.slug)
 
           return (
             <div
               key={layer.slug}
-              className={`rounded px-2 py-1.5 transition ${
+              className={`group rounded px-2 py-1.5 transition ${
                 active ? 'bg-sky-500/15 ring-1 ring-sky-500/40' : 'hover:bg-zinc-800/70'
               }`}
             >
@@ -705,11 +1250,28 @@ function LayerGroup({
                 >
                   {layer.name}
                 </button>
-                {layer.is_locked ? (
-                  <LockClosedIcon className="size-3 text-amber-400" title="Locked" />
-                ) : (
-                  <LockOpenIcon className="size-3 text-zinc-600" title="Unlocked" />
+                {isCustom && onDelete && (
+                  <button
+                    type="button"
+                    onClick={() => onDelete(layer)}
+                    className="text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:text-red-400"
+                    title={`Delete ${layer.name}`}
+                  >
+                    <TrashIcon className="size-3" />
+                  </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => onToggleLock(layer)}
+                  className="hover:opacity-80"
+                  title={layer.is_locked ? 'Unlock layer' : 'Lock layer'}
+                >
+                  {layer.is_locked ? (
+                    <LockClosedIcon className="size-3 text-amber-400" />
+                  ) : (
+                    <LockOpenIcon className="size-3 text-zinc-600 hover:text-zinc-400" />
+                  )}
+                </button>
               </div>
 
               {active && visible && (

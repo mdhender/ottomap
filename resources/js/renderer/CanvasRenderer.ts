@@ -44,62 +44,82 @@ export interface BenchmarkReport {
   memoryMB: number
 }
 
+export interface RenderLayerSpec {
+  layer: LayerPayload
+  opacity: number // 0..1
+}
+
+type NumericRampKind = 'none' | 'elevation' | 'temperature' | 'precipitation' | 'percent' | 'generic'
+
 interface ColorPalette {
   cssByCode: Map<number, string>
   rgbaByCode: Map<number, number>
   defaultCss: string
   defaultRgba: number
-  isElevation: boolean
+  numericRamp: NumericRampKind
+}
+
+function packRgba(r: number, g: number, b: number): number {
+  return (255 << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)
+}
+
+function rgbCss(r: number, g: number, b: number): string {
+  return `rgb(${r & 255},${g & 255},${b & 255})`
 }
 
 function hexToPackedRgba(hex: string): number {
   const clean = hex.replace('#', '')
-  const r = parseInt(clean.slice(0, 2), 16) || 120
-  const g = parseInt(clean.slice(2, 4), 16) || 120
-  const b = parseInt(clean.slice(4, 6), 16) || 120
-  // Little-endian ABGR for Uint32Array view over ImageData.data
-  return (255 << 24) | (b << 16) | (g << 8) | r
+  const r = parseInt(clean.slice(0, 2), 16)
+  const g = parseInt(clean.slice(2, 4), 16)
+  const b = parseInt(clean.slice(4, 6), 16)
+  return packRgba(Number.isNaN(r) ? 120 : r, Number.isNaN(g) ? 120 : g, Number.isNaN(b) ? 120 : b)
 }
 
-function elevationToRgba(elev: number): number {
-  let r: number
-  let g: number
-  let b: number
-  if (elev < -1500) {
-    r = 18; g = 52; b = 96
-  } else if (elev < -200) {
-    r = 31; g = 83; b = 128
-  } else if (elev < -20) {
-    r = 60; g = 141; b = 188
-  } else if (elev < 0) {
-    r = 108; g = 188; b = 214
-  } else if (elev < 200) {
-    r = 165; g = 214; b = 111
-  } else if (elev < 500) {
-    r = 180; g = 196; b = 120
-  } else if (elev < 900) {
-    r = 196; g = 178; b = 126
-  } else if (elev < 1400) {
-    r = 152; g = 136; b = 116
-  } else if (elev < 1900) {
-    r = 138; g = 132; b = 126
-  } else {
-    r = 236; g = 242; b = 246
+function lerpRgb(t: number, r0: number, g0: number, b0: number, r1: number, g1: number, b1: number): [number, number, number] {
+  const u = Math.max(0, Math.min(1, t))
+  return [
+    Math.round(r0 + (r1 - r0) * u),
+    Math.round(g0 + (g1 - g0) * u),
+    Math.round(b0 + (b1 - b0) * u),
+  ]
+}
+
+function elevationRgb(elev: number): [number, number, number] {
+  if (elev < -1500) return [18, 52, 96]
+  if (elev < -200) return [31, 83, 128]
+  if (elev < -20) return [60, 141, 188]
+  if (elev < 0) return [108, 188, 214]
+  if (elev < 200) return [165, 214, 111]
+  if (elev < 500) return [180, 196, 120]
+  if (elev < 900) return [196, 178, 126]
+  if (elev < 1400) return [152, 136, 116]
+  if (elev < 1900) return [138, 132, 126]
+  return [236, 242, 246]
+}
+
+function numericRgb(val: number, kind: NumericRampKind): [number, number, number] {
+  if (kind === 'elevation') {
+    return elevationRgb(val)
   }
-  return (255 << 24) | (b << 16) | (g << 8) | r
-}
-
-function elevationToCss(elev: number): string {
-  if (elev < -1500) return '#123460'
-  if (elev < -200) return '#1f5380'
-  if (elev < -20) return '#3c8dbc'
-  if (elev < 0) return '#6cbcd6'
-  if (elev < 200) return '#a5d66f'
-  if (elev < 500) return '#b4c478'
-  if (elev < 900) return '#c4b27e'
-  if (elev < 1400) return '#988874'
-  if (elev < 1900) return '#8a847e'
-  return '#ecf2f6'
+  if (kind === 'temperature') {
+    // Stored as 0.1 C (-300 = -30C, 350 = +35C)
+    const t = Math.max(0, Math.min(1, (val + 200) / 550))
+    if (t < 0.5) return lerpRgb(t * 2, 59, 130, 246, 134, 239, 172)
+    return lerpRgb((t - 0.5) * 2, 134, 239, 172, 239, 68, 68)
+  }
+  if (kind === 'precipitation') {
+    const t = Math.max(0, Math.min(1, val / 2500))
+    if (t < 0.5) return lerpRgb(t * 2, 214, 188, 124, 94, 186, 145)
+    return lerpRgb((t - 0.5) * 2, 94, 186, 145, 29, 78, 216)
+  }
+  if (kind === 'percent') {
+    const t = Math.max(0, Math.min(1, val / 100))
+    return lerpRgb(t, 168, 138, 102, 56, 161, 105)
+  }
+  // Generic continuous ramp (0..1000)
+  const t = Math.max(0, Math.min(1, val / 1000))
+  if (t < 0.5) return lerpRgb(t * 2, 30, 41, 59, 56, 189, 248)
+  return lerpRgb((t - 0.5) * 2, 56, 189, 248, 250, 204, 21)
 }
 
 function buildPalette(layer: LayerPayload): ColorPalette {
@@ -109,13 +129,32 @@ function buildPalette(layer: LayerPayload): ColorPalette {
     cssByCode.set(c.code, c.color_hex)
     rgbaByCode.set(c.code, hexToPackedRgba(c.color_hex))
   }
-  const defaultCss = cssByCode.get(layer.default_value) ?? '#6b7280'
+
+  let numericRamp: NumericRampKind = 'none'
+  if (layer.categories.length === 0) {
+    if (layer.slug === 'elevation') numericRamp = 'elevation'
+    else if (layer.slug === 'temperature') numericRamp = 'temperature'
+    else if (layer.slug === 'precipitation') numericRamp = 'precipitation'
+    else if (layer.unit === '%') numericRamp = 'percent'
+    else numericRamp = 'generic'
+  }
+
+  const defaultCss =
+    numericRamp !== 'none'
+      ? rgbCss(...numericRgb(layer.default_value, numericRamp))
+      : (cssByCode.get(layer.default_value) ?? '#6b7280')
+
+  const defaultRgba =
+    numericRamp !== 'none'
+      ? packRgba(...numericRgb(layer.default_value, numericRamp))
+      : hexToPackedRgba(defaultCss)
+
   return {
     cssByCode,
     rgbaByCode,
     defaultCss,
-    defaultRgba: hexToPackedRgba(defaultCss),
-    isElevation: layer.slug === 'elevation',
+    defaultRgba,
+    numericRamp,
   }
 }
 
@@ -124,9 +163,9 @@ export class CanvasRenderer {
   private readonly ctx: CanvasRenderingContext2D
   private readonly meta: MapMeta
   private readonly store: ChunkStore
-  private activeLayer: LayerPayload
-  private palette: ColorPalette
-  private readonly tileCache = new Map<number, HTMLCanvasElement>()
+  private renderLayers: RenderLayerSpec[]
+  private readonly palettesByLayer = new Map<number, ColorPalette>()
+  private readonly tileCacheByLayer = new Map<number, Map<number, HTMLCanvasElement>>()
 
   private camera: CameraState = { x: 0, y: 0, scale: 16 }
   private width = 1
@@ -134,6 +173,7 @@ export class CanvasRenderer {
   private dpr = 1
   private hovered: HexPick | null = null
   private selected: HexPick | null = null
+  private brushPreviewRadius = 0
   private showOutlines = true
   private dirty = true
   private rafId: number | null = null
@@ -142,7 +182,7 @@ export class CanvasRenderer {
 
   onFrameStats?: (stats: FrameStats) => void
 
-  constructor(canvas: HTMLCanvasElement, meta: MapMeta, store: ChunkStore, activeLayer: LayerPayload) {
+  constructor(canvas: HTMLCanvasElement, meta: MapMeta, store: ChunkStore, initialLayers: RenderLayerSpec[]) {
     const ctx = canvas.getContext('2d', { alpha: false })
     if (!ctx) {
       throw new Error('Canvas 2D context unavailable')
@@ -151,8 +191,10 @@ export class CanvasRenderer {
     this.ctx = ctx
     this.meta = meta
     this.store = store
-    this.activeLayer = activeLayer
-    this.palette = buildPalette(activeLayer)
+    this.renderLayers = initialLayers
+    for (const spec of initialLayers) {
+      this.palettesByLayer.set(spec.layer.id, buildPalette(spec.layer))
+    }
   }
 
   resize(cssWidth: number, cssHeight: number): void {
@@ -179,11 +221,16 @@ export class CanvasRenderer {
     this.requestRender()
   }
 
-  setActiveLayer(layer: LayerPayload): void {
-    if (this.activeLayer.id === layer.id) return
-    this.activeLayer = layer
-    this.palette = buildPalette(layer)
-    this.tileCache.clear()
+  setRenderLayers(specs: RenderLayerSpec[], rebuildPalettes = false): void {
+    this.renderLayers = specs
+    for (const spec of specs) {
+      if (rebuildPalettes || !this.palettesByLayer.has(spec.layer.id)) {
+        this.palettesByLayer.set(spec.layer.id, buildPalette(spec.layer))
+        if (rebuildPalettes) {
+          this.tileCacheByLayer.delete(spec.layer.id)
+        }
+      }
+    }
     this.requestRender()
   }
 
@@ -192,13 +239,24 @@ export class CanvasRenderer {
     this.requestRender()
   }
 
-  invalidateAllTiles(): void {
-    this.tileCache.clear()
+  setBrushPreviewRadius(radius: number): void {
+    if (this.brushPreviewRadius === radius) return
+    this.brushPreviewRadius = radius
     this.requestRender()
   }
 
-  invalidateTile(cx: number, cy: number): void {
-    this.tileCache.delete(chunkKey(cx, cy))
+  invalidateAllTiles(): void {
+    this.tileCacheByLayer.clear()
+    this.requestRender()
+  }
+
+  invalidateLayer(layerId: number): void {
+    this.tileCacheByLayer.delete(layerId)
+    this.requestRender()
+  }
+
+  invalidateTile(layerId: number, cx: number, cy: number): void {
+    this.tileCacheByLayer.get(layerId)?.delete(chunkKey(cx, cy))
     this.requestRender()
   }
 
@@ -269,13 +327,9 @@ export class CanvasRenderer {
       cancelAnimationFrame(this.rafId)
       this.rafId = null
     }
-    this.tileCache.clear()
+    this.tileCacheByLayer.clear()
   }
 
-  /**
-   * Runs a 120-frame animated pan & zoom benchmark sweep across the full map
-   * and returns timing statistics (avg/p95 render ms, FPS, memory).
-   */
   runBenchmark(seedMs: number): Promise<BenchmarkReport> {
     const bounds = mapWorldBounds(this.meta.cols, this.meta.rows, this.meta.orientation)
     const overviewScale = Math.max(
@@ -300,9 +354,6 @@ export class CanvasRenderer {
         prevTs = ts
 
         const t = frame / (totalFrames - 1)
-        // Phase 1 (0..0.35): zoom in from overview -> detail;
-        // Phase 2 (0.35..0.75): pan across world at detail/medium zoom;
-        // Phase 3 (0.75..1.0): zoom back out to overview.
         if (t < 0.35) {
           const u = t / 0.35
           this.camera.scale = overviewScale * Math.pow(detailScale / overviewScale, u)
@@ -347,6 +398,19 @@ export class CanvasRenderer {
     })
   }
 
+  private effectiveLayerStack(): RenderLayerSpec[] {
+    if (this.renderLayers.length === 0) return []
+    // Skip any layers completely occluded by a 100% opaque layer above them.
+    let startIdx = 0
+    for (let i = this.renderLayers.length - 1; i >= 0; i--) {
+      if (this.renderLayers[i].opacity >= 0.999) {
+        startIdx = i
+        break
+      }
+    }
+    return this.renderLayers.slice(startIdx).filter((s) => s.opacity > 0.001)
+  }
+
   private renderFrame(ts: number): FrameStats {
     const t0 = performance.now()
     if (this.lastFrameTs > 0 && ts > this.lastFrameTs) {
@@ -357,6 +421,7 @@ export class CanvasRenderer {
 
     const ctx = this.ctx
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    ctx.globalAlpha = 1
     ctx.fillStyle = '#09090b'
     ctx.fillRect(0, 0, this.width, this.height)
 
@@ -381,17 +446,30 @@ export class CanvasRenderer {
     const visibleRows = Math.max(0, range.row1 - range.row0 + 1)
     const visibleHexes = visibleCols * visibleRows
 
+    const stack = this.effectiveLayerStack()
     let lod: FrameStats['lod'] = 'vector'
     if (this.camera.scale < 4.5) {
       lod = 'bitmap'
-      this.renderBitmapChunks(range.col0, range.col1, range.row0, range.row1)
+      for (const spec of stack) {
+        ctx.globalAlpha = spec.opacity
+        this.renderBitmapChunks(spec.layer, range.col0, range.col1, range.row0, range.row1)
+      }
     } else {
       lod = this.camera.scale >= 12 ? 'detail' : 'vector'
-      this.renderVectorHexes(range.col0, range.col1, range.row0, range.row1)
+      for (let i = 0; i < stack.length; i++) {
+        const spec = stack[i]
+        const isTop = i === stack.length - 1
+        ctx.globalAlpha = spec.opacity
+        this.renderVectorHexes(spec.layer, range.col0, range.col1, range.row0, range.row1, isTop)
+      }
     }
+    ctx.globalAlpha = 1
 
     if (this.hovered) {
       this.drawHexOutline(this.hovered.col, this.hovered.row, 'rgba(255,255,255,0.85)', 1.75)
+      if (this.brushPreviewRadius > 0) {
+        this.drawBrushPreview(this.hovered.col, this.hovered.row, this.brushPreviewRadius)
+      }
     }
     if (this.selected) {
       this.drawHexOutline(this.selected.col, this.selected.row, '#38bdf8', 2.5)
@@ -409,9 +487,14 @@ export class CanvasRenderer {
     return stats
   }
 
-  private getOrBuildTile(cx: number, cy: number): HTMLCanvasElement {
+  private getOrBuildTile(layer: LayerPayload, cx: number, cy: number): HTMLCanvasElement {
+    let layerTiles = this.tileCacheByLayer.get(layer.id)
+    if (!layerTiles) {
+      layerTiles = new Map()
+      this.tileCacheByLayer.set(layer.id, layerTiles)
+    }
     const key = chunkKey(cx, cy)
-    const cached = this.tileCache.get(key)
+    const cached = layerTiles.get(key)
     if (cached) return cached
 
     const colBase = cx * CHUNK_SIZE
@@ -426,20 +509,23 @@ export class CanvasRenderer {
     const img = tctx.createImageData(w, h)
     const pixels = new Uint32Array(img.data.buffer)
 
-    const chunk = this.store.getChunk(this.activeLayer.id, cx, cy)
-    const palette = this.palette
+    const chunk = this.store.getChunk(layer.id, cx, cy)
+    let palette = this.palettesByLayer.get(layer.id)
+    if (!palette) {
+      palette = buildPalette(layer)
+      this.palettesByLayer.set(layer.id, palette)
+    }
 
     if (!chunk) {
-      const fill = palette.isElevation
-        ? elevationToRgba(this.activeLayer.default_value)
-        : palette.defaultRgba
-      pixels.fill(fill)
-    } else if (palette.isElevation) {
+      pixels.fill(palette.defaultRgba)
+    } else if (palette.numericRamp !== 'none') {
+      const ramp = palette.numericRamp
       for (let lr = 0; lr < h; lr++) {
         const srcRow = lr << 6
         const dstRow = lr * w
         for (let lc = 0; lc < w; lc++) {
-          pixels[dstRow + lc] = elevationToRgba(chunk[srcRow | lc])
+          const [r, g, b] = numericRgb(chunk[srcRow | lc], ramp)
+          pixels[dstRow + lc] = packRgba(r, g, b)
         }
       }
     } else {
@@ -454,11 +540,11 @@ export class CanvasRenderer {
     }
 
     tctx.putImageData(img, 0, 0)
-    this.tileCache.set(key, tile)
+    layerTiles.set(key, tile)
     return tile
   }
 
-  private renderBitmapChunks(col0: number, col1: number, row0: number, row1: number): void {
+  private renderBitmapChunks(layer: LayerPayload, col0: number, col1: number, row0: number, row1: number): void {
     const cx0 = col0 >> 6
     const cx1 = col1 >> 6
     const cy0 = row0 >> 6
@@ -478,7 +564,7 @@ export class CanvasRenderer {
       const rowBase = cy * CHUNK_SIZE
       for (let cx = cx0; cx <= cx1; cx++) {
         const colBase = cx * CHUNK_SIZE
-        const tile = this.getOrBuildTile(cx, cy)
+        const tile = this.getOrBuildTile(layer, cx, cy)
 
         const wx = colBase * stepX - (isFlat ? 1 : SQRT3 / 2)
         const wy = rowBase * stepY - (isFlat ? SQRT3 / 2 : 1)
@@ -492,7 +578,14 @@ export class CanvasRenderer {
     }
   }
 
-  private renderVectorHexes(col0: number, col1: number, row0: number, row1: number): void {
+  private renderVectorHexes(
+    layer: LayerPayload,
+    col0: number,
+    col1: number,
+    row0: number,
+    row1: number,
+    drawDecor: boolean
+  ): void {
     const ctx = this.ctx
     const scale = this.camera.scale
     const halfW = this.width / 2
@@ -502,7 +595,6 @@ export class CanvasRenderer {
     const layout = this.meta.offset_layout
     const corners = this.meta.orientation === 'flat' ? FLAT_CORNERS : POINTY_CORNERS
 
-    // Slightly expand fill radius by 0.4px to prevent subpixel hairline seams between hexes.
     const fillScale = scale + 0.4
     const dx0 = corners[0][0] * fillScale
     const dy0 = corners[0][1] * fillScale
@@ -517,10 +609,14 @@ export class CanvasRenderer {
     const dx5 = corners[5][0] * fillScale
     const dy5 = corners[5][1] * fillScale
 
-    const drawOutline = this.showOutlines && scale >= 12
-    const drawCoords = scale >= 30
-    const layerId = this.activeLayer.id
-    const palette = this.palette
+    const drawOutline = drawDecor && this.showOutlines && scale >= 12
+    const drawCoords = drawDecor && scale >= 30
+    const layerId = layer.id
+    let palette = this.palettesByLayer.get(layerId)
+    if (!palette) {
+      palette = buildPalette(layer)
+      this.palettesByLayer.set(layerId, palette)
+    }
 
     if (drawOutline) {
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.24)'
@@ -539,9 +635,13 @@ export class CanvasRenderer {
         const sy = (w.y - camY) * scale + halfH
 
         const val = this.store.getValue(layerId, col, row)
-        const color = palette.isElevation
-          ? elevationToCss(val)
-          : palette.cssByCode.get(val) ?? palette.defaultCss
+        let color: string
+        if (palette.numericRamp !== 'none') {
+          const [r, g, b] = numericRgb(val, palette.numericRamp)
+          color = rgbCss(r, g, b)
+        } else {
+          color = palette.cssByCode.get(val) ?? palette.defaultCss
+        }
 
         ctx.beginPath()
         ctx.moveTo(sx + dx0, sy + dy0)
@@ -583,5 +683,23 @@ export class CanvasRenderer {
     ctx.strokeStyle = color
     ctx.lineWidth = lineWidth
     ctx.stroke()
+  }
+
+  private drawBrushPreview(col: number, row: number, radius: number): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const w = offsetToWorld(col, row, this.meta.offset_layout)
+    const sx = (w.x - this.camera.x) * scale + this.width / 2
+    const sy = (w.y - this.camera.y) * scale + this.height / 2
+    const pxRadius = (radius + 0.5) * SQRT3 * scale
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(sx, sy, pxRadius, 0, Math.PI * 2)
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)'
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([5, 4])
+    ctx.stroke()
+    ctx.restore()
   }
 }
