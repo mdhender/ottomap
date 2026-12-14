@@ -13,30 +13,34 @@ export function isDenseStorageType(storageType: StorageType): boolean {
   )
 }
 
-function allocateArray(storageType: StorageType, defaultValue: number): DenseArray {
+export function allocateDenseArray(storageType: StorageType, length: number, defaultValue = 0): DenseArray {
   let arr: DenseArray
   switch (storageType) {
     case 'float32':
-      arr = new Float32Array(CHUNK_AREA)
+      arr = new Float32Array(length)
       break
     case 'int16':
-      arr = new Int16Array(CHUNK_AREA)
+      arr = new Int16Array(length)
       break
     case 'uint32':
-      arr = new Uint32Array(CHUNK_AREA)
+      arr = new Uint32Array(length)
       break
     case 'uint8':
-      arr = new Uint8Array(CHUNK_AREA)
+      arr = new Uint8Array(length)
       break
     case 'uint16':
     default:
-      arr = new Uint16Array(CHUNK_AREA)
+      arr = new Uint16Array(length)
       break
   }
   if (defaultValue !== 0) {
     arr.fill(defaultValue)
   }
   return arr
+}
+
+function allocateArray(storageType: StorageType, defaultValue: number): DenseArray {
+  return allocateDenseArray(storageType, CHUNK_AREA, defaultValue)
 }
 
 function arrayFromBytes(storageType: StorageType, bytes: Uint8Array): DenseArray {
@@ -95,8 +99,38 @@ export class ChunkStore {
     this.dirtyByLayer.delete(layerId)
   }
 
+  getLayer(layerId: number): LayerPayload | undefined {
+    return this.layersById.get(layerId)
+  }
+
   getChunk(layerId: number, cx: number, cy: number): DenseArray | undefined {
     return this.chunksByLayer.get(layerId)?.get(chunkKey(cx, cy))
+  }
+
+  ensureChunk(layerId: number, cx: number, cy: number): DenseArray | null {
+    const layer = this.layersById.get(layerId)
+    if (!layer || !isDenseStorageType(layer.storage_type)) return null
+    let map = this.chunksByLayer.get(layerId)
+    if (!map) {
+      map = new Map()
+      this.chunksByLayer.set(layerId, map)
+    }
+    const key = chunkKey(cx, cy)
+    let arr = map.get(key)
+    if (!arr) {
+      arr = allocateArray(layer.storage_type, layer.default_value)
+      map.set(key, arr)
+    }
+    return arr
+  }
+
+  markChunkDirty(layerId: number, cx: number, cy: number): void {
+    let dirty = this.dirtyByLayer.get(layerId)
+    if (!dirty) {
+      dirty = new Set()
+      this.dirtyByLayer.set(layerId, dirty)
+    }
+    dirty.add(chunkKey(cx, cy))
   }
 
   getValue(layerId: number, col: number, row: number): number {

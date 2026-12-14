@@ -2,15 +2,19 @@ import { Head } from '@inertiajs/react'
 import {
   ArrowDownTrayIcon,
   ArrowLeftIcon,
+  ArrowUturnLeftIcon,
+  ArrowUturnRightIcon,
   BoltIcon,
   CursorArrowRaysIcon,
   EyeDropperIcon,
   EyeIcon,
   EyeSlashIcon,
+  FunnelIcon,
   LockClosedIcon,
   LockOpenIcon,
   MagnifyingGlassMinusIcon,
   MagnifyingGlassPlusIcon,
+  MinusIcon,
   PaintBrushIcon,
   PencilIcon,
   PencilSquareIcon,
@@ -18,6 +22,7 @@ import {
   ScaleIcon,
   SparklesIcon,
   Squares2X2Icon,
+  StopIcon,
   SwatchIcon,
   TrashIcon,
   ViewfinderCircleIcon,
@@ -25,9 +30,15 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { CategoryDialog } from '../../components/CategoryDialog'
-import { MapCanvas, type EditorToolId, type MapCanvasHandle } from '../../components/MapCanvas'
+import {
+  MapCanvas,
+  type EditorToolId,
+  type MapCanvasHandle,
+  type SelectSubMode,
+} from '../../components/MapCanvas'
 import { NewLayerDialog } from '../../components/NewLayerDialog'
 import { NewMapDialog } from '../../components/NewMapDialog'
+import { SelectByAttributeDialog } from '../../components/SelectByAttributeDialog'
 import { Badge } from '../../components/ui/badge'
 import {
   Dropdown,
@@ -41,6 +52,18 @@ import {
 } from '../../components/ui/dropdown'
 import { Link } from '../../components/ui/link'
 import { ChunkStore, isDenseStorageType } from '../../editor/chunkStore'
+import { HistoryStack, type HistoryCommand } from '../../editor/history'
+import {
+  copyFromSelection,
+  fillSelection,
+  pasteClipboard,
+  type HexClipboard,
+} from '../../editor/operations'
+import {
+  SelectionMask,
+  computeSelectionStats,
+  type AttributeQueryResult,
+} from '../../editor/selection'
 import type { BenchmarkReport, FrameStats, HexPick, RenderLayerSpec } from '../../renderer/CanvasRenderer'
 import type { LayerCategory, LayerPayload, MapMeta, MapView } from '../../types/map'
 
@@ -81,10 +104,19 @@ const TOOLS: {
   { id: 'select', label: 'Select', key: 'V', icon: CursorArrowRaysIcon },
   { id: 'pencil', label: 'Pencil', key: 'P', icon: PencilIcon },
   { id: 'brush', label: 'Brush', key: 'B', icon: PaintBrushIcon },
+  { id: 'fill', label: 'Fill', key: 'G', icon: SwatchIcon },
+  { id: 'line', label: 'Line', key: 'L', icon: MinusIcon },
+  { id: 'rect', label: 'Rect', key: 'R', icon: StopIcon },
   { id: 'erase', label: 'Eraser', key: 'E', icon: Squares2X2Icon },
-  { id: 'sample', label: 'Eyedropper', key: 'I', icon: EyeDropperIcon },
-  { id: 'fill', label: 'Flood Fill', key: 'G', icon: SwatchIcon, disabled: true },
+  { id: 'sample', label: 'Sample', key: 'I', icon: EyeDropperIcon },
   { id: 'measure', label: 'Measure', key: 'M', icon: ScaleIcon, disabled: true },
+]
+
+const SELECT_SUBMODES: { id: SelectSubMode; label: string; title: string }[] = [
+  { id: 'hex', label: 'Hex', title: 'Click or drag to select hexes (Shift: add, Alt: subtract)' },
+  { id: 'box', label: 'Box', title: 'Drag a rectangular marquee to select hexes' },
+  { id: 'lasso', label: 'Lasso', title: 'Draw a freehand polygon to select hexes' },
+  { id: 'contiguous', label: 'Wand', title: 'Click to select contiguous hexes with the same value' },
 ]
 
 function parseViewVisible(view: MapView | undefined): Set<string> {
@@ -149,7 +181,9 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
   )
   const [activeTool, setActiveTool] = useState<EditorToolId>('brush')
+  const [selectSubMode, setSelectSubMode] = useState<SelectSubMode>('hex')
   const [brushRadius, setBrushRadius] = useState(2)
+  const [rectOutlineOnly, setRectOutlineOnly] = useState(false)
   const [paintValues, setPaintValues] = useState<Record<number, number>>(() => {
     const init: Record<number, number> = {}
     for (const l of initialLayers) {
@@ -162,9 +196,13 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
   const [newLayerOpen, setNewLayerOpen] = useState(false)
   const [categoryDialogOpen, setCategoryDialogOpen] = useState(false)
   const [editingCategory, setEditingCategory] = useState<LayerCategory | null>(null)
+  const [attributeDialogOpen, setAttributeDialogOpen] = useState(false)
 
   const [hoveredHex, setHoveredHex] = useState<HexPick | null>(null)
   const [selectedHex, setSelectedHex] = useState<HexPick | null>(null)
+  const [clipboard, setClipboard] = useState<HexClipboard | null>(null)
+  const [historyRev, setHistoryRev] = useState(0)
+  const [selectionRev, setSelectionRev] = useState(0)
   const [frameStats, setFrameStats] = useState<FrameStats>({
     renderMs: 0,
     fps: 60,
@@ -193,8 +231,10 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     }, 2800)
   }, [])
 
-  // Stable ChunkStore per map document so dynamic layer edits never wipe unsaved chunks.
+  // Stable ChunkStore, HistoryStack, and SelectionMask per map document.
   const store = useMemo(() => new ChunkStore(meta.cols, meta.rows, initialLayers), [slug, meta.cols, meta.rows])
+  const history = useMemo(() => new HistoryStack(100), [slug])
+  const selectionMask = useMemo(() => new SelectionMask(meta.cols, meta.rows), [slug, meta.cols, meta.rows])
 
   const activeLayer = useMemo(
     () => layers.find((l) => l.slug === activeLayerSlug) ?? layers[0],
@@ -294,19 +334,281 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [store])
 
-  // Keyboard shortcuts for tools, brush size, and save.
+  const handleCommitCommand = useCallback(
+    (command: HistoryCommand, changedCount: number) => {
+      history.push(command)
+      setHistoryRev((r) => r + 1)
+      setDirtyChunkCount(store.dirtyChunkCount())
+      setDataRevision((r) => r + 1)
+      if (changedCount >= 100) {
+        showNotice(`${command.label}: ${changedCount.toLocaleString()} hexes`)
+      }
+    },
+    [history, store, showNotice]
+  )
+
+  const handleUndo = useCallback(() => {
+    const res = history.undo(store)
+    if (!res) return
+    canvasRef.current?.invalidateChunks(res.touchedChunks)
+    setHistoryRev((r) => r + 1)
+    setDirtyChunkCount(store.dirtyChunkCount())
+    setDataRevision((r) => r + 1)
+    showNotice(`Undid ${res.command.label}`)
+  }, [history, store, showNotice])
+
+  const handleRedo = useCallback(() => {
+    const res = history.redo(store)
+    if (!res) return
+    canvasRef.current?.invalidateChunks(res.touchedChunks)
+    setHistoryRev((r) => r + 1)
+    setDirtyChunkCount(store.dirtyChunkCount())
+    setDataRevision((r) => r + 1)
+    showNotice(`Redid ${res.command.label}`)
+  }, [history, store, showNotice])
+
+  const handleSelectionChange = useCallback(() => {
+    setSelectionRev((r) => r + 1)
+  }, [])
+
+  const handleClearSelection = useCallback(() => {
+    if (selectionMask.clear()) {
+      canvasRef.current?.invalidateSelection()
+      setSelectionRev((r) => r + 1)
+    }
+  }, [selectionMask])
+
+  const handleSelectAll = useCallback(() => {
+    selectionMask.selectAll()
+    canvasRef.current?.invalidateSelection()
+    setSelectionRev((r) => r + 1)
+    showNotice(`Selected all ${selectionMask.count.toLocaleString()} hexes`)
+  }, [selectionMask, showNotice])
+
+  const handleInvertSelection = useCallback(() => {
+    selectionMask.invert()
+    canvasRef.current?.invalidateSelection()
+    setSelectionRev((r) => r + 1)
+    showNotice(`Inverted selection (${selectionMask.count.toLocaleString()} hexes)`)
+  }, [selectionMask, showNotice])
+
+  const handleFillSelection = useCallback(
+    (value: number, label: string) => {
+      if (!activeLayer) return
+      if (activeLayer.is_locked || !isDenseStorageType(activeLayer.storage_type)) {
+        showNotice(`${activeLayer.name} is locked or non-grid`)
+        return
+      }
+      if (selectionMask.isEmpty()) return
+      const res = fillSelection(store, activeLayer, selectionMask, value, label)
+      if (res.command) {
+        canvasRef.current?.invalidateChunks(res.touchedChunks)
+        history.push(res.command)
+        setHistoryRev((r) => r + 1)
+        setDirtyChunkCount(store.dirtyChunkCount())
+        setDataRevision((r) => r + 1)
+        showNotice(
+          `${label}: ${res.changedCount.toLocaleString()} hexes in ${res.elapsedMs.toFixed(1)} ms`
+        )
+      } else {
+        showNotice('Selection already has that value')
+      }
+    },
+    [activeLayer, selectionMask, store, history, showNotice]
+  )
+
+  const handleCopy = useCallback(() => {
+    if (!activeLayer) return
+    const clip = copyFromSelection(store, activeLayer, selectionMask, selectedHex)
+    if (!clip) {
+      showNotice('Nothing selected to copy')
+      return
+    }
+    setClipboard(clip)
+    showNotice(`Copied ${clip.count.toLocaleString()} hex${clip.count === 1 ? '' : 'es'} from ${activeLayer.name}`)
+  }, [activeLayer, store, selectionMask, selectedHex, showNotice])
+
+  const handleCut = useCallback(() => {
+    if (!activeLayer) return
+    if (activeLayer.is_locked || !isDenseStorageType(activeLayer.storage_type)) {
+      showNotice(`${activeLayer.name} is locked — unlock it to cut`)
+      return
+    }
+    const clip = copyFromSelection(store, activeLayer, selectionMask, selectedHex)
+    if (!clip) {
+      showNotice('Nothing selected to cut')
+      return
+    }
+    setClipboard(clip)
+    if (!selectionMask.isEmpty()) {
+      const res = fillSelection(store, activeLayer, selectionMask, activeLayer.default_value, 'Cut')
+      if (res.command) {
+        canvasRef.current?.invalidateChunks(res.touchedChunks)
+        history.push(res.command)
+        setHistoryRev((r) => r + 1)
+        setDirtyChunkCount(store.dirtyChunkCount())
+        setDataRevision((r) => r + 1)
+      }
+    } else if (selectedHex) {
+      const before = store.getValue(activeLayer.id, selectedHex.col, selectedHex.row)
+      if (before !== activeLayer.default_value) {
+        const ch = store.setValue(activeLayer.id, selectedHex.col, selectedHex.row, activeLayer.default_value)
+        if (ch) {
+          canvasRef.current?.invalidateChunks([{ layerId: activeLayer.id, cx: ch.cx, cy: ch.cy }])
+          const beforeArr = new Float32Array([before])
+          const afterArr = new Float32Array([activeLayer.default_value])
+          history.push({
+            label: 'Cut',
+            diffs: [
+              {
+                layerId: activeLayer.id,
+                storageType: activeLayer.storage_type,
+                indices: new Uint32Array([selectedHex.row * meta.cols + selectedHex.col]),
+                before: beforeArr,
+                after: afterArr,
+              },
+            ],
+          })
+          setHistoryRev((r) => r + 1)
+          setDirtyChunkCount(store.dirtyChunkCount())
+          setDataRevision((r) => r + 1)
+        }
+      }
+    }
+    showNotice(`Cut ${clip.count.toLocaleString()} hex${clip.count === 1 ? '' : 'es'} from ${activeLayer.name}`)
+  }, [activeLayer, store, selectionMask, selectedHex, history, meta.cols, showNotice])
+
+  const handlePaste = useCallback(() => {
+    if (!activeLayer || !clipboard) {
+      showNotice('Clipboard is empty')
+      return
+    }
+    if (activeLayer.is_locked || !isDenseStorageType(activeLayer.storage_type)) {
+      showNotice(`${activeLayer.name} is locked — unlock it to paste`)
+      return
+    }
+    const anchor = hoveredHex ?? selectedHex ?? { col: clipboard.originCol + 1, row: clipboard.originRow + 1 }
+    const res = pasteClipboard(
+      store,
+      activeLayer,
+      clipboard,
+      anchor.col,
+      anchor.row,
+      meta.wrap_x,
+      meta.wrap_y,
+      selectionMask
+    )
+    canvasRef.current?.invalidateSelection()
+    setSelectionRev((r) => r + 1)
+    if (res.command) {
+      canvasRef.current?.invalidateChunks(res.touchedChunks)
+      history.push(res.command)
+      setHistoryRev((r) => r + 1)
+      setDirtyChunkCount(store.dirtyChunkCount())
+      setDataRevision((r) => r + 1)
+      showNotice(`Pasted ${clipboard.count.toLocaleString()} hexes at (${anchor.col}, ${anchor.row})`)
+    } else {
+      showNotice(`Pasted at (${anchor.col}, ${anchor.row}) (no value changes)`)
+    }
+  }, [activeLayer, clipboard, hoveredHex, selectedHex, store, meta.wrap_x, meta.wrap_y, selectionMask, history, showNotice])
+
+  const handleAttributeSelectionApplied = useCallback(
+    (result: AttributeQueryResult) => {
+      canvasRef.current?.invalidateSelection()
+      setSelectionRev((r) => r + 1)
+      showNotice(
+        `Selected ${result.selectedCount.toLocaleString()} hexes (${result.matchedCount.toLocaleString()} matched in ${result.elapsedMs.toFixed(1)} ms)`
+      )
+    },
+    [showNotice]
+  )
+
+  const handleAttributeSelectAndFill = useCallback(
+    (result: AttributeQueryResult) => {
+      canvasRef.current?.invalidateSelection()
+      setSelectionRev((r) => r + 1)
+      if (!activeLayer || selectionMask.isEmpty()) return
+      const res = fillSelection(store, activeLayer, selectionMask, activePaintValue, 'Attribute Fill')
+      if (res.command) {
+        canvasRef.current?.invalidateChunks(res.touchedChunks)
+        history.push(res.command)
+        setHistoryRev((r) => r + 1)
+        setDirtyChunkCount(store.dirtyChunkCount())
+        setDataRevision((r) => r + 1)
+        showNotice(
+          `Query (${result.elapsedMs.toFixed(1)} ms) + filled ${res.changedCount.toLocaleString()} hexes (${res.elapsedMs.toFixed(1)} ms)`
+        )
+      }
+    },
+    [activeLayer, selectionMask, store, activePaintValue, history, showNotice]
+  )
+
+  // Keyboard shortcuts for tools, undo/redo, clipboard, selection, brush size, and save.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      const inTextInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+      const mod = e.metaKey || e.ctrlKey
+      const key = e.key.toLowerCase()
+
+      if (mod && key === 's') {
         e.preventDefault()
         void handleSave()
         return
       }
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) {
+
+      if (inTextInput) return
+
+      if (mod && key === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) handleRedo()
+        else handleUndo()
         return
       }
-      switch (e.key.toLowerCase()) {
+      if (mod && key === 'y') {
+        e.preventDefault()
+        handleRedo()
+        return
+      }
+      if (mod && key === 'c') {
+        e.preventDefault()
+        handleCopy()
+        return
+      }
+      if (mod && key === 'x') {
+        e.preventDefault()
+        handleCut()
+        return
+      }
+      if (mod && key === 'v') {
+        e.preventDefault()
+        handlePaste()
+        return
+      }
+      if (mod && key === 'a') {
+        e.preventDefault()
+        if (e.shiftKey) setAttributeDialogOpen(true)
+        else handleSelectAll()
+        return
+      }
+
+      if (e.key === 'Escape') {
+        if (!selectionMask.isEmpty()) {
+          e.preventDefault()
+          handleClearSelection()
+        }
+        return
+      }
+
+      if ((e.key === 'Backspace' || e.key === 'Delete') && !selectionMask.isEmpty() && activeLayer) {
+        e.preventDefault()
+        handleFillSelection(activeLayer.default_value, 'Erase Selection')
+        return
+      }
+
+      if (mod || e.altKey) return
+
+      switch (key) {
         case 'v':
           setActiveTool('select')
           break
@@ -315,6 +617,15 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
           break
         case 'b':
           setActiveTool('brush')
+          break
+        case 'g':
+          setActiveTool('fill')
+          break
+        case 'l':
+          setActiveTool('line')
+          break
+        case 'r':
+          setActiveTool('rect')
           break
         case 'e':
           setActiveTool('erase')
@@ -332,7 +643,19 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [handleSave])
+  }, [
+    handleSave,
+    handleUndo,
+    handleRedo,
+    handleCopy,
+    handleCut,
+    handlePaste,
+    handleSelectAll,
+    handleClearSelection,
+    handleFillSelection,
+    selectionMask,
+    activeLayer,
+  ])
 
   const dataLayers = useMemo(() => layers.filter((l) => l.kind === 'data'), [layers])
   const derivedLayers = useMemo(() => layers.filter((l) => l.kind === 'derived'), [layers])
@@ -477,17 +800,6 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     }
   }
 
-  const handleStrokeEnd = useCallback(
-    (paintedHexes: number) => {
-      setDirtyChunkCount(store.dirtyChunkCount())
-      setDataRevision((r) => r + 1)
-      if (paintedHexes >= 100) {
-        showNotice(`Painted ${paintedHexes.toLocaleString()} hexes (in memory)`)
-      }
-    },
-    [store, showNotice]
-  )
-
   const handleSample = useCallback(
     (value: number) => {
       if (!activeLayer) return
@@ -516,6 +828,30 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     const val = store.getValue(activeLayer.id, hoveredHex.col, hoveredHex.row)
     return formatLayerValue(activeLayer, val)
   }, [hoveredHex, activeLayer, store, dataRevision])
+
+  const selectionStats = useMemo(() => {
+    void selectionRev
+    void dataRevision
+    return computeSelectionStats(store, selectionMask, elevationLayer?.id)
+  }, [store, selectionMask, elevationLayer?.id, selectionRev, dataRevision])
+
+  // Read history state derived from historyRev so undo/redo UI stays reactive.
+  const canUndo = useMemo(() => {
+    void historyRev
+    return history.canUndo()
+  }, [history, historyRev])
+  const canRedo = useMemo(() => {
+    void historyRev
+    return history.canRedo()
+  }, [history, historyRev])
+  const undoLabel = useMemo(() => {
+    void historyRev
+    return history.undoLabel()
+  }, [history, historyRev])
+  const redoLabel = useMemo(() => {
+    void historyRev
+    return history.redoLabel()
+  }, [history, historyRev])
 
   const canManageCategories =
     Boolean(activeLayer) &&
@@ -562,16 +898,55 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
               Edit
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
-              <DropdownItem disabled>
-                Undo
+              <DropdownItem disabled={!canUndo} onClick={handleUndo}>
+                {undoLabel ? `Undo ${undoLabel}` : 'Undo'}
                 <DropdownShortcut keys="⌘Z" />
               </DropdownItem>
-              <DropdownItem disabled>
-                Redo
+              <DropdownItem disabled={!canRedo} onClick={handleRedo}>
+                {redoLabel ? `Redo ${redoLabel}` : 'Redo'}
                 <DropdownShortcut keys="⇧⌘Z" />
               </DropdownItem>
               <DropdownDivider />
-              <DropdownItem disabled>Select by Attribute…</DropdownItem>
+              <DropdownItem disabled={selectionStats.count === 0 && !selectedHex} onClick={handleCut}>
+                Cut
+                <DropdownShortcut keys="⌘X" />
+              </DropdownItem>
+              <DropdownItem disabled={selectionStats.count === 0 && !selectedHex} onClick={handleCopy}>
+                Copy
+                <DropdownShortcut keys="⌘C" />
+              </DropdownItem>
+              <DropdownItem disabled={!clipboard} onClick={handlePaste}>
+                Paste
+                <DropdownShortcut keys="⌘V" />
+              </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem
+                disabled={selectionStats.count === 0 || !activeLayer}
+                onClick={() => handleFillSelection(activePaintValue, 'Fill Selection')}
+              >
+                Fill Selection
+              </DropdownItem>
+              <DropdownItem
+                disabled={selectionStats.count === 0 || !activeLayer}
+                onClick={() => activeLayer && handleFillSelection(activeLayer.default_value, 'Erase Selection')}
+              >
+                Erase Selection
+              </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem onClick={handleSelectAll}>
+                Select All
+                <DropdownShortcut keys="⌘A" />
+              </DropdownItem>
+              <DropdownItem onClick={handleInvertSelection}>Invert Selection</DropdownItem>
+              <DropdownItem disabled={selectionStats.count === 0} onClick={handleClearSelection}>
+                Clear Selection
+                <DropdownShortcut keys="Esc" />
+              </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem onClick={() => setAttributeDialogOpen(true)}>
+                Select by Attribute…
+                <DropdownShortcut keys="⇧⌘A" />
+              </DropdownItem>
             </DropdownMenu>
           </Dropdown>
 
@@ -687,9 +1062,81 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
               <span className="w-10 font-mono text-zinc-200">{brushRadius} hex</span>
             </div>
           )}
+
+          {activeTool === 'select' && (
+            <div className="ml-2 flex items-center gap-1 border-l border-zinc-800 pl-3">
+              {SELECT_SUBMODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setSelectSubMode(m.id)}
+                  title={m.title}
+                  className={`rounded px-2 py-0.5 text-[11px] transition ${
+                    selectSubMode === m.id
+                      ? 'bg-zinc-100 font-medium text-zinc-950'
+                      : 'bg-zinc-800/80 text-zinc-300 hover:bg-zinc-700'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setAttributeDialogOpen(true)}
+                title="Select by Attribute (⇧⌘A)"
+                className="ml-1 flex items-center gap-1 rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25"
+              >
+                <FunnelIcon className="size-3" />
+                <span>Query</span>
+              </button>
+            </div>
+          )}
+
+          {activeTool === 'rect' && (
+            <div className="ml-2 flex items-center gap-1.5 border-l border-zinc-800 pl-3 text-zinc-400">
+              <button
+                type="button"
+                onClick={() => setRectOutlineOnly(false)}
+                className={`rounded px-2 py-0.5 text-[11px] ${
+                  !rectOutlineOnly ? 'bg-zinc-100 font-medium text-zinc-950' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                }`}
+              >
+                Filled
+              </button>
+              <button
+                type="button"
+                onClick={() => setRectOutlineOnly(true)}
+                className={`rounded px-2 py-0.5 text-[11px] ${
+                  rectOutlineOnly ? 'bg-zinc-100 font-medium text-zinc-950' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                }`}
+              >
+                Outline
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={handleUndo}
+            title={undoLabel ? `Undo ${undoLabel} (⌘Z)` : 'Undo (⌘Z)'}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ArrowUturnLeftIcon className="size-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={handleRedo}
+            title={redoLabel ? `Redo ${redoLabel} (⇧⌘Z)` : 'Redo (⇧⌘Z)'}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ArrowUturnRightIcon className="size-4" />
+          </button>
+
+          <div className="mx-1 h-4 w-px bg-zinc-800" />
           <button
             type="button"
             disabled={dirtyChunkCount === 0 || saving}
@@ -838,19 +1285,64 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                   ref={canvasRef}
                   meta={meta}
                   store={store}
+                  selectionMask={selectionMask}
                   activeLayer={activeLayer}
                   renderLayers={renderLayers}
                   activeTool={activeTool}
+                  selectSubMode={selectSubMode}
                   brushRadius={brushRadius}
+                  rectOutlineOnly={rectOutlineOnly}
                   paintValue={activePaintValue}
                   showOutlines={showOutlines}
                   onHover={setHoveredHex}
                   onSelect={setSelectedHex}
+                  onSelectionChange={handleSelectionChange}
                   onSample={handleSample}
-                  onStrokeEnd={handleStrokeEnd}
+                  onCommitCommand={handleCommitCommand}
                   onLockedAttempt={handleLockedAttempt}
                   onStats={setFrameStats}
                 />
+              )}
+
+              {/* Selection Action Bar */}
+              {selectionStats.count > 0 && (
+                <div className="absolute top-2.5 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md border border-sky-500/40 bg-zinc-900/95 px-2.5 py-1 text-xs shadow-lg backdrop-blur-xs">
+                  <span className="font-mono text-sky-300">
+                    {selectionStats.count.toLocaleString()} selected
+                  </span>
+                  <div className="h-3.5 w-px bg-zinc-700" />
+                  <button
+                    type="button"
+                    onClick={() => handleFillSelection(activePaintValue, 'Fill Selection')}
+                    className="rounded bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/35"
+                    title="Fill selected hexes on active layer with current paint value"
+                  >
+                    Fill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => activeLayer && handleFillSelection(activeLayer.default_value, 'Erase Selection')}
+                    className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                    title="Reset selected hexes to layer default (Backspace)"
+                  >
+                    Erase
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleInvertSelection}
+                    className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                  >
+                    Invert
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearSelection}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                    title="Clear selection (Esc)"
+                  >
+                    Clear
+                  </button>
+                </div>
               )}
 
               {/* Subtle performance HUD */}
@@ -1088,6 +1580,12 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
           <span>
             Wrap: {meta.wrap_x ? 'X' : '—'} / {meta.wrap_y ? 'Y' : '—'}
           </span>
+          {selectionStats.count > 0 && (
+            <span className="text-sky-400">
+              Sel: {selectionStats.count.toLocaleString()}
+              {selectionStats.avgElevation !== null && ` (avg ${Math.round(selectionStats.avgElevation)} m)`}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-4">
           <span>Space+Drag to pan</span>
@@ -1123,6 +1621,16 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
           onDeleted={handleCategoryDeleted}
         />
       )}
+      <SelectByAttributeDialog
+        open={attributeDialogOpen}
+        onClose={() => setAttributeDialogOpen(false)}
+        layers={layers}
+        store={store}
+        selectionMask={selectionMask}
+        activeLayer={activeLayer}
+        onSelectionApplied={handleAttributeSelectionApplied}
+        onSelectAndFill={handleAttributeSelectAndFill}
+      />
     </div>
   )
 }

@@ -1,5 +1,6 @@
 import type { LayerPayload, MapMeta } from '../types/map'
 import type { ChunkStore } from '../editor/chunkStore'
+import type { SelectionMask } from '../editor/selection'
 import {
   CHUNK_SIZE,
   FLAT_CORNERS,
@@ -11,6 +12,8 @@ import {
   offsetToWorld,
   visibleOffsetRange,
   worldToOffset,
+  type OffsetCoord,
+  type WorldPoint,
 } from '../editor/hexMath'
 
 export interface CameraState {
@@ -166,6 +169,12 @@ export class CanvasRenderer {
   private renderLayers: RenderLayerSpec[]
   private readonly palettesByLayer = new Map<number, ColorPalette>()
   private readonly tileCacheByLayer = new Map<number, Map<number, HTMLCanvasElement>>()
+  private selectionMask: SelectionMask | null = null
+  private selectionRevision = -1
+  private readonly selectionTileCache = new Map<number, HTMLCanvasElement | null>()
+  private previewHexes: readonly OffsetCoord[] | null = null
+  private lassoPolygon: readonly WorldPoint[] | null = null
+  private marqueeRect: { x0: number; y0: number; x1: number; y1: number } | null = null
 
   private camera: CameraState = { x: 0, y: 0, scale: 16 }
   private width = 1
@@ -272,6 +281,34 @@ export class CanvasRenderer {
     this.requestRender()
   }
 
+  setSelectionMask(mask: SelectionMask | null): void {
+    this.selectionMask = mask
+    this.selectionRevision = -1
+    this.selectionTileCache.clear()
+    this.requestRender()
+  }
+
+  invalidateSelection(): void {
+    this.selectionRevision = -1
+    this.selectionTileCache.clear()
+    this.requestRender()
+  }
+
+  setPreviewHexes(hexes: readonly OffsetCoord[] | null): void {
+    this.previewHexes = hexes
+    this.requestRender()
+  }
+
+  setLassoPolygon(points: readonly WorldPoint[] | null): void {
+    this.lassoPolygon = points
+    this.requestRender()
+  }
+
+  setMarqueeRect(rect: { x0: number; y0: number; x1: number; y1: number } | null): void {
+    this.marqueeRect = rect
+    this.requestRender()
+  }
+
   panBy(dxCss: number, dyCss: number): void {
     this.camera.x -= dxCss / this.camera.scale
     this.camera.y -= dyCss / this.camera.scale
@@ -328,6 +365,7 @@ export class CanvasRenderer {
       this.rafId = null
     }
     this.tileCacheByLayer.clear()
+    this.selectionTileCache.clear()
   }
 
   runBenchmark(seedMs: number): Promise<BenchmarkReport> {
@@ -464,6 +502,27 @@ export class CanvasRenderer {
       }
     }
     ctx.globalAlpha = 1
+
+    // Pass 10: Selection mask, tool previews, and hover/inspected hex highlighting
+    if (this.selectionMask && !this.selectionMask.isEmpty()) {
+      if (this.camera.scale < 4.5) {
+        this.renderSelectionBitmap(range.col0, range.col1, range.row0, range.row1)
+      } else {
+        this.renderSelectionVector(range.col0, range.col1, range.row0, range.row1)
+      }
+    }
+
+    if (this.previewHexes && this.previewHexes.length > 0) {
+      this.drawPreviewHexes(this.previewHexes)
+    }
+
+    if (this.lassoPolygon && this.lassoPolygon.length >= 2) {
+      this.drawLassoPolygon(this.lassoPolygon)
+    }
+
+    if (this.marqueeRect) {
+      this.drawMarqueeRect(this.marqueeRect)
+    }
 
     if (this.hovered) {
       this.drawHexOutline(this.hovered.col, this.hovered.row, 'rgba(255,255,255,0.85)', 1.75)
@@ -700,6 +759,260 @@ export class CanvasRenderer {
     ctx.lineWidth = 1.5
     ctx.setLineDash([5, 4])
     ctx.stroke()
+    ctx.restore()
+  }
+
+  private getOrBuildSelectionTile(cx: number, cy: number): HTMLCanvasElement | null {
+    const mask = this.selectionMask
+    if (!mask) return null
+    if (this.selectionRevision !== mask.revision) {
+      this.selectionTileCache.clear()
+      this.selectionRevision = mask.revision
+    }
+
+    const key = chunkKey(cx, cy)
+    if (this.selectionTileCache.has(key)) {
+      return this.selectionTileCache.get(key) ?? null
+    }
+
+    const colBase = cx * CHUNK_SIZE
+    const rowBase = cy * CHUNK_SIZE
+    const w = Math.min(CHUNK_SIZE, this.meta.cols - colBase)
+    const h = Math.min(CHUNK_SIZE, this.meta.rows - rowBase)
+    const cols = this.meta.cols
+    const bits = mask.bits
+
+    let hasAny = false
+    for (let lr = 0; lr < h && !hasAny; lr++) {
+      const rowOff = (rowBase + lr) * cols + colBase
+      for (let lc = 0; lc < w; lc++) {
+        if (bits[rowOff + lc] === 1) {
+          hasAny = true
+          break
+        }
+      }
+    }
+
+    if (!hasAny) {
+      this.selectionTileCache.set(key, null)
+      return null
+    }
+
+    const tile = document.createElement('canvas')
+    tile.width = w
+    tile.height = h
+    const tctx = tile.getContext('2d')!
+    const img = tctx.createImageData(w, h)
+    const pixels = new Uint32Array(img.data.buffer)
+    // Semi-transparent sky-400 (#38bdf8 at alpha 135) in little-endian ABGR.
+    const selRgba = (135 << 24) | (248 << 16) | (189 << 8) | 56
+
+    for (let lr = 0; lr < h; lr++) {
+      const rowOff = (rowBase + lr) * cols + colBase
+      const dstRow = lr * w
+      for (let lc = 0; lc < w; lc++) {
+        if (bits[rowOff + lc] === 1) {
+          pixels[dstRow + lc] = selRgba
+        }
+      }
+    }
+
+    tctx.putImageData(img, 0, 0)
+    this.selectionTileCache.set(key, tile)
+    return tile
+  }
+
+  private renderSelectionBitmap(col0: number, col1: number, row0: number, row1: number): void {
+    const mask = this.selectionMask
+    const bounds = mask?.bounds
+    if (!mask || !bounds) return
+
+    const c0 = Math.max(col0, bounds.minCol)
+    const c1 = Math.min(col1, bounds.maxCol)
+    const r0 = Math.max(row0, bounds.minRow)
+    const r1 = Math.min(row1, bounds.maxRow)
+    if (c0 > c1 || r0 > r1) return
+
+    const cx0 = c0 >> 6
+    const cx1 = c1 >> 6
+    const cy0 = r0 >> 6
+    const cy1 = r1 >> 6
+
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const isFlat = this.meta.orientation === 'flat'
+    const stepX = isFlat ? 1.5 : SQRT3
+    const stepY = isFlat ? SQRT3 : 1.5
+
+    ctx.imageSmoothingEnabled = false
+    for (let cy = cy0; cy <= cy1; cy++) {
+      const rowBase = cy * CHUNK_SIZE
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const tile = this.getOrBuildSelectionTile(cx, cy)
+        if (!tile) continue
+        const colBase = cx * CHUNK_SIZE
+        const wx = colBase * stepX - (isFlat ? 1 : SQRT3 / 2)
+        const wy = rowBase * stepY - (isFlat ? SQRT3 / 2 : 1)
+        const sx = (wx - this.camera.x) * scale + halfW
+        const sy = (wy - this.camera.y) * scale + halfH
+        const sw = tile.width * stepX * scale + 0.5
+        const sh = tile.height * stepY * scale + 0.5
+        ctx.drawImage(tile, sx, sy, sw, sh)
+      }
+    }
+  }
+
+  private renderSelectionVector(col0: number, col1: number, row0: number, row1: number): void {
+    const mask = this.selectionMask
+    const bounds = mask?.bounds
+    if (!mask || !bounds) return
+
+    const c0 = Math.max(col0, bounds.minCol)
+    const c1 = Math.min(col1, bounds.maxCol)
+    const r0 = Math.max(row0, bounds.minRow)
+    const r1 = Math.min(row1, bounds.maxRow)
+    if (c0 > c1 || r0 > r1) return
+
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const camX = this.camera.x
+    const camY = this.camera.y
+    const layout = this.meta.offset_layout
+    const corners = this.meta.orientation === 'flat' ? FLAT_CORNERS : POINTY_CORNERS
+    const cols = this.meta.cols
+    const bits = mask.bits
+
+    const dx0 = corners[0][0] * scale
+    const dy0 = corners[0][1] * scale
+    const dx1 = corners[1][0] * scale
+    const dy1 = corners[1][1] * scale
+    const dx2 = corners[2][0] * scale
+    const dy2 = corners[2][1] * scale
+    const dx3 = corners[3][0] * scale
+    const dy3 = corners[3][1] * scale
+    const dx4 = corners[4][0] * scale
+    const dy4 = corners[4][1] * scale
+    const dx5 = corners[5][0] * scale
+    const dy5 = corners[5][1] * scale
+
+    ctx.beginPath()
+    let any = false
+    for (let row = r0; row <= r1; row++) {
+      const rowOff = row * cols
+      for (let col = c0; col <= c1; col++) {
+        if (bits[rowOff + col] !== 1) continue
+        any = true
+        const w = offsetToWorld(col, row, layout)
+        const sx = (w.x - camX) * scale + halfW
+        const sy = (w.y - camY) * scale + halfH
+        ctx.moveTo(sx + dx0, sy + dy0)
+        ctx.lineTo(sx + dx1, sy + dy1)
+        ctx.lineTo(sx + dx2, sy + dy2)
+        ctx.lineTo(sx + dx3, sy + dy3)
+        ctx.lineTo(sx + dx4, sy + dy4)
+        ctx.lineTo(sx + dx5, sy + dy5)
+        ctx.closePath()
+      }
+    }
+    if (!any) return
+
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.28)'
+    ctx.fill()
+    if (scale >= 8) {
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.85)'
+      ctx.lineWidth = Math.max(1, scale * 0.06)
+      ctx.stroke()
+    }
+  }
+
+  private drawPreviewHexes(hexes: readonly OffsetCoord[]): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const camX = this.camera.x
+    const camY = this.camera.y
+    const layout = this.meta.offset_layout
+    const corners = this.meta.orientation === 'flat' ? FLAT_CORNERS : POINTY_CORNERS
+
+    ctx.beginPath()
+    for (let i = 0; i < hexes.length; i++) {
+      const { col, row } = hexes[i]
+      const w = offsetToWorld(col, row, layout)
+      const sx = (w.x - camX) * scale + halfW
+      const sy = (w.y - camY) * scale + halfH
+      for (let c = 0; c < 6; c++) {
+        const px = sx + corners[c][0] * scale
+        const py = sy + corners[c][1] * scale
+        if (c === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      }
+      ctx.closePath()
+    }
+    ctx.fillStyle = 'rgba(250, 204, 21, 0.32)'
+    ctx.fill()
+    if (scale >= 6) {
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)'
+      ctx.lineWidth = Math.max(1, scale * 0.06)
+      ctx.stroke()
+    }
+  }
+
+  private drawLassoPolygon(points: readonly WorldPoint[]): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const camX = this.camera.x
+    const camY = this.camera.y
+
+    ctx.save()
+    ctx.beginPath()
+    for (let i = 0; i < points.length; i++) {
+      const sx = (points[i].x - camX) * scale + halfW
+      const sy = (points[i].y - camY) * scale + halfH
+      if (i === 0) ctx.moveTo(sx, sy)
+      else ctx.lineTo(sx, sy)
+    }
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.14)'
+    ctx.fill()
+    ctx.strokeStyle = '#38bdf8'
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([5, 4])
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  private drawMarqueeRect(rect: { x0: number; y0: number; x1: number; y1: number }): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const camX = this.camera.x
+    const camY = this.camera.y
+
+    const sx0 = (rect.x0 - camX) * scale + halfW
+    const sy0 = (rect.y0 - camY) * scale + halfH
+    const sx1 = (rect.x1 - camX) * scale + halfW
+    const sy1 = (rect.y1 - camY) * scale + halfH
+
+    const x = Math.min(sx0, sx1)
+    const y = Math.min(sy0, sy1)
+    const w = Math.abs(sx1 - sx0)
+    const h = Math.abs(sy1 - sy0)
+
+    ctx.save()
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.14)'
+    ctx.fillRect(x, y, w, h)
+    ctx.strokeStyle = '#38bdf8'
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([5, 4])
+    ctx.strokeRect(x, y, w, h)
     ctx.restore()
   }
 }

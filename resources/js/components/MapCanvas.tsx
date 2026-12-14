@@ -1,6 +1,19 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { isDenseStorageType, type ChunkStore } from '../editor/chunkStore'
-import { axialToOffset, hexDisk, hexLine, offsetToAxial } from '../editor/hexMath'
+import {
+  axialToOffset,
+  hexDisk,
+  hexLine,
+  hexRect,
+  offsetToAxial,
+  offsetToWorld,
+  visibleOffsetRange,
+  type OffsetCoord,
+  type WorldPoint,
+} from '../editor/hexMath'
+import { StrokeDiffBuilder, type HistoryCommand, type TouchedChunk } from '../editor/history'
+import { floodFill, paintHexList } from '../editor/operations'
+import type { SelectionMask, SelectionMode } from '../editor/selection'
 import {
   CanvasRenderer,
   type BenchmarkReport,
@@ -10,13 +23,16 @@ import {
 } from '../renderer/CanvasRenderer'
 import type { LayerPayload, MapMeta } from '../types/map'
 
-export type EditorToolId = 'select' | 'pencil' | 'brush' | 'fill' | 'erase' | 'sample' | 'measure'
+export type EditorToolId = 'select' | 'pencil' | 'brush' | 'fill' | 'line' | 'rect' | 'erase' | 'sample' | 'measure'
+export type SelectSubMode = 'hex' | 'box' | 'lasso' | 'contiguous'
 
 export interface MapCanvasHandle {
   fitToViewport: () => void
   zoomBy: (factor: number) => void
   invalidateAllTiles: () => void
   invalidateLayer: (layerId: number) => void
+  invalidateChunks: (chunks: readonly TouchedChunk[]) => void
+  invalidateSelection: () => void
   refreshPalettes: () => void
   runBenchmark: (seedMs: number) => Promise<BenchmarkReport>
 }
@@ -24,34 +40,48 @@ export interface MapCanvasHandle {
 interface MapCanvasProps {
   meta: MapMeta
   store: ChunkStore
+  selectionMask: SelectionMask
   activeLayer: LayerPayload
   renderLayers: RenderLayerSpec[]
   activeTool: EditorToolId
+  selectSubMode: SelectSubMode
   brushRadius: number
+  rectOutlineOnly: boolean
   paintValue: number
   showOutlines: boolean
   onHover: (pick: HexPick | null) => void
   onSelect: (pick: HexPick | null) => void
+  onSelectionChange: () => void
   onSample: (value: number, pick: HexPick) => void
-  onStrokeEnd: (paintedHexes: number) => void
+  onCommitCommand: (command: HistoryCommand, changedCount: number) => void
   onLockedAttempt: () => void
   onStats: (stats: FrameStats) => void
+}
+
+function selectionModeFromEvent(e: PointerEvent): SelectionMode {
+  if (e.shiftKey) return 'add'
+  if (e.altKey) return 'subtract'
+  return 'replace'
 }
 
 export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas(
   {
     meta,
     store,
+    selectionMask,
     activeLayer,
     renderLayers,
     activeTool,
+    selectSubMode,
     brushRadius,
+    rectOutlineOnly,
     paintValue,
     showOutlines,
     onHover,
     onSelect,
+    onSelectionChange,
     onSample,
-    onStrokeEnd,
+    onCommitCommand,
     onLockedAttempt,
     onStats,
   },
@@ -68,13 +98,16 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     activeLayer,
     renderLayers,
     activeTool,
+    selectSubMode,
     brushRadius,
+    rectOutlineOnly,
     paintValue,
     spaceHeld,
     onHover,
     onSelect,
+    onSelectionChange,
     onSample,
-    onStrokeEnd,
+    onCommitCommand,
     onLockedAttempt,
     onStats,
   })
@@ -82,13 +115,16 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     activeLayer,
     renderLayers,
     activeTool,
+    selectSubMode,
     brushRadius,
+    rectOutlineOnly,
     paintValue,
     spaceHeld,
     onHover,
     onSelect,
+    onSelectionChange,
     onSample,
-    onStrokeEnd,
+    onCommitCommand,
     onLockedAttempt,
     onStats,
   }
@@ -102,6 +138,15 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     },
     invalidateAllTiles: () => rendererRef.current?.invalidateAllTiles(),
     invalidateLayer: (layerId: number) => rendererRef.current?.invalidateLayer(layerId),
+    invalidateChunks: (chunks: readonly TouchedChunk[]) => {
+      const r = rendererRef.current
+      if (!r) return
+      for (let i = 0; i < chunks.length; i++) {
+        r.invalidateTile(chunks[i].layerId, chunks[i].cx, chunks[i].cy)
+      }
+      r.requestRender()
+    },
+    invalidateSelection: () => rendererRef.current?.invalidateSelection(),
     refreshPalettes: () => rendererRef.current?.setRenderLayers(stateRef.current.renderLayers, true),
     runBenchmark: async (seedMs: number) => {
       if (!rendererRef.current) {
@@ -141,6 +186,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     if (!container || !canvas) return
 
     const renderer = new CanvasRenderer(canvas, meta, store, stateRef.current.renderLayers)
+    renderer.setSelectionMask(selectionMask)
     rendererRef.current = renderer
 
     let lastStatsEmit = 0
@@ -175,7 +221,8 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       e.preventDefault()
     }
 
-    let mode: 'none' | 'pan' | 'paint' = 'none'
+    type DragMode = 'none' | 'pan' | 'paint' | 'line' | 'rect' | 'select-hex' | 'select-box' | 'select-lasso'
+    let mode: DragMode = 'none'
     let didDrag = false
     let startX = 0
     let startY = 0
@@ -183,7 +230,29 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     let lastY = 0
     let lastHoverEmit = 0
     let lastPaintHex: HexPick | null = null
-    let strokePaintedCount = 0
+    let strokeBuilder: StrokeDiffBuilder | null = null
+    let strokeLabel = 'Paint'
+
+    let shapeStartHex: HexPick | null = null
+    let shapePreviewHexes: OffsetCoord[] = []
+    let activeSelectMode: SelectionMode = 'replace'
+    let selectStartWorld: WorldPoint | null = null
+    let lassoPoints: WorldPoint[] = []
+    let lastSelectHex: HexPick | null = null
+
+    const computeLineHexes = (a: HexPick, b: HexPick): OffsetCoord[] => {
+      const axialA = offsetToAxial(a.col, a.row, meta.offset_layout)
+      const axialB = offsetToAxial(b.col, b.row, meta.offset_layout)
+      const line = hexLine(axialA, axialB)
+      const out: OffsetCoord[] = []
+      for (let i = 0; i < line.length; i++) {
+        const off = axialToOffset(line[i].q, line[i].r, meta.offset_layout)
+        if (off.col >= 0 && off.col < meta.cols && off.row >= 0 && off.row < meta.rows) {
+          out.push(off)
+        }
+      }
+      return out
+    }
 
     const applyStamp = (centerCol: number, centerRow: number, radius: number, value: number): number => {
       const layer = stateRef.current.activeLayer
@@ -197,11 +266,16 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         meta.wrap_x,
         meta.wrap_y
       )
+      const constrain = !selectionMask.isEmpty()
       let changed = 0
       for (let i = 0; i < hexes.length; i++) {
         const h = hexes[i]
+        if (constrain && !selectionMask.has(h.col, h.row)) continue
+        const before = store.getValue(layer.id, h.col, h.row)
+        if (before === value) continue
         const touched = store.setValue(layer.id, h.col, h.row, value)
         if (touched) {
+          strokeBuilder?.record(h.col, h.row, before, value)
           renderer.invalidateTile(layer.id, touched.cx, touched.cy)
           changed++
         }
@@ -218,7 +292,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       const targetVal = tool === 'erase' ? layer.default_value : value
 
       if (!lastPaintHex) {
-        strokePaintedCount += applyStamp(pick.col, pick.row, stampRadius, targetVal)
+        applyStamp(pick.col, pick.row, stampRadius, targetVal)
         lastPaintHex = pick
         return
       }
@@ -233,7 +307,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       for (let i = 1; i < line.length; i++) {
         const off = axialToOffset(line[i].q, line[i].r, meta.offset_layout)
         if (off.col >= 0 && off.col < meta.cols && off.row >= 0 && off.row < meta.rows) {
-          strokePaintedCount += applyStamp(off.col, off.row, stampRadius, targetVal)
+          applyStamp(off.col, off.row, stampRadius, targetVal)
         }
       }
       lastPaintHex = pick
@@ -244,22 +318,17 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       const rect = canvas.getBoundingClientRect()
       const sx = e.clientX - rect.left
       const sy = e.clientY - rect.top
-      const { activeTool: tool, activeLayer: layer, spaceHeld: isSpace } = stateRef.current
+      const {
+        activeTool: tool,
+        selectSubMode: subMode,
+        activeLayer: layer,
+        spaceHeld: isSpace,
+        paintValue: value,
+        rectOutlineOnly: outlineOnly,
+      } = stateRef.current
 
-      // Middle click, right click, Space+drag, or Select/Measure tools pan.
-      const isPaintTool = tool === 'pencil' || tool === 'brush' || tool === 'erase'
-      if (e.button === 1 || e.button === 2 || isSpace || !isPaintTool) {
-        if (e.button === 0 && tool === 'sample' && !isSpace) {
-          const pick = renderer.pickHex(sx, sy)
-          if (pick) {
-            const sampled = store.getValue(layer.id, pick.col, pick.row)
-            renderer.setSelected(pick)
-            stateRef.current.onSelect(pick)
-            stateRef.current.onSample(sampled, pick)
-          }
-          return
-        }
-
+      // Middle click, right click, Space+drag, or Measure tool always pans.
+      if (e.button === 1 || e.button === 2 || isSpace || tool === 'measure') {
         mode = 'pan'
         didDrag = false
         startX = lastX = e.clientX
@@ -268,15 +337,145 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         return
       }
 
-      // Painting tool on left click
+      // Eyedropper
+      if (tool === 'sample') {
+        const pick = renderer.pickHex(sx, sy)
+        if (pick) {
+          const sampled = store.getValue(layer.id, pick.col, pick.row)
+          renderer.setSelected(pick)
+          stateRef.current.onSelect(pick)
+          stateRef.current.onSample(sampled, pick)
+        }
+        return
+      }
+
+      // Select tools
+      if (tool === 'select') {
+        activeSelectMode = selectionModeFromEvent(e)
+        const pick = renderer.pickHex(sx, sy)
+
+        if (subMode === 'contiguous') {
+          if (pick) {
+            renderer.setSelected(pick)
+            stateRef.current.onSelect(pick)
+            selectionMask.selectContiguous(
+              store,
+              layer.id,
+              pick.col,
+              pick.row,
+              meta.offset_layout,
+              meta.wrap_x,
+              meta.wrap_y,
+              activeSelectMode
+            )
+            renderer.invalidateSelection()
+            stateRef.current.onSelectionChange()
+          }
+          return
+        }
+
+        if (subMode === 'box') {
+          mode = 'select-box'
+          didDrag = false
+          startX = e.clientX
+          startY = e.clientY
+          selectStartWorld = renderer.screenToWorld(sx, sy)
+          renderer.setMarqueeRect({
+            x0: selectStartWorld.x,
+            y0: selectStartWorld.y,
+            x1: selectStartWorld.x,
+            y1: selectStartWorld.y,
+          })
+          canvas.setPointerCapture(e.pointerId)
+          return
+        }
+
+        if (subMode === 'lasso') {
+          mode = 'select-lasso'
+          didDrag = false
+          startX = e.clientX
+          startY = e.clientY
+          const w = renderer.screenToWorld(sx, sy)
+          lassoPoints = [w]
+          renderer.setLassoPolygon(lassoPoints)
+          canvas.setPointerCapture(e.pointerId)
+          return
+        }
+
+        // Default: hex select (click to inspect/select, drag to paint-select hexes)
+        mode = 'select-hex'
+        didDrag = false
+        startX = e.clientX
+        startY = e.clientY
+        lastSelectHex = pick
+        canvas.setPointerCapture(e.pointerId)
+        if (pick) {
+          renderer.setSelected(pick)
+          stateRef.current.onSelect(pick)
+          selectionMask.applyHexes([{ col: pick.col, row: pick.row }], activeSelectMode)
+          renderer.invalidateSelection()
+          stateRef.current.onSelectionChange()
+        } else if (activeSelectMode === 'replace') {
+          if (selectionMask.clear()) {
+            renderer.invalidateSelection()
+            stateRef.current.onSelectionChange()
+          }
+        }
+        return
+      }
+
+      // Mutating tools require an unlocked dense layer.
       if (layer.is_locked || !isDenseStorageType(layer.storage_type)) {
         stateRef.current.onLockedAttempt()
         return
       }
 
+      // Flood Fill
+      if (tool === 'fill') {
+        const pick = renderer.pickHex(sx, sy)
+        if (!pick) return
+        const res = floodFill(
+          store,
+          layer,
+          pick.col,
+          pick.row,
+          value,
+          meta.offset_layout,
+          meta.wrap_x,
+          meta.wrap_y,
+          selectionMask
+        )
+        if (res.command) {
+          for (let i = 0; i < res.touchedChunks.length; i++) {
+            const c = res.touchedChunks[i]
+            renderer.invalidateTile(c.layerId, c.cx, c.cy)
+          }
+          renderer.requestRender()
+          stateRef.current.onCommitCommand(res.command, res.changedCount)
+        }
+        return
+      }
+
+      // Line or Rectangle shape tools
+      if (tool === 'line' || tool === 'rect') {
+        const pick = renderer.pickHex(sx, sy)
+        if (!pick) return
+        mode = tool
+        shapeStartHex = pick
+        shapePreviewHexes =
+          tool === 'line'
+            ? [{ col: pick.col, row: pick.row }]
+            : hexRect(pick.col, pick.row, pick.col, pick.row, meta.cols, meta.rows, outlineOnly)
+        renderer.setPreviewHexes(shapePreviewHexes)
+        canvas.setPointerCapture(e.pointerId)
+        return
+      }
+
+      // Pencil, Brush, Eraser
       mode = 'paint'
       lastPaintHex = null
-      strokePaintedCount = 0
+      strokeBuilder = new StrokeDiffBuilder(layer.id, layer.storage_type, meta.cols)
+      strokeLabel = tool === 'erase' ? 'Erase' : tool === 'pencil' ? 'Pencil' : 'Brush Stroke'
       canvas.setPointerCapture(e.pointerId)
 
       const pick = renderer.pickHex(sx, sy)
@@ -306,11 +505,61 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         }
       }
 
+      if (mode === 'select-box' && selectStartWorld) {
+        if (!didDrag && Math.hypot(e.clientX - startX, e.clientY - startY) > 3) {
+          didDrag = true
+        }
+        const cur = renderer.screenToWorld(sx, sy)
+        renderer.setMarqueeRect({
+          x0: selectStartWorld.x,
+          y0: selectStartWorld.y,
+          x1: cur.x,
+          y1: cur.y,
+        })
+        return
+      }
+
+      if (mode === 'select-lasso') {
+        if (!didDrag && Math.hypot(e.clientX - startX, e.clientY - startY) > 3) {
+          didDrag = true
+        }
+        const cur = renderer.screenToWorld(sx, sy)
+        const prev = lassoPoints[lassoPoints.length - 1]
+        if (!prev || Math.hypot(cur.x - prev.x, cur.y - prev.y) > 0.35) {
+          lassoPoints.push(cur)
+          renderer.setLassoPolygon(lassoPoints)
+        }
+        return
+      }
+
       const pick = renderer.pickHex(sx, sy)
       renderer.setHovered(pick)
 
       if (mode === 'paint' && pick) {
         paintToPick(pick)
+      } else if (mode === 'line' && shapeStartHex && pick) {
+        shapePreviewHexes = computeLineHexes(shapeStartHex, pick)
+        renderer.setPreviewHexes(shapePreviewHexes)
+      } else if (mode === 'rect' && shapeStartHex && pick) {
+        shapePreviewHexes = hexRect(
+          shapeStartHex.col,
+          shapeStartHex.row,
+          pick.col,
+          pick.row,
+          meta.cols,
+          meta.rows,
+          stateRef.current.rectOutlineOnly
+        )
+        renderer.setPreviewHexes(shapePreviewHexes)
+      } else if (mode === 'select-hex' && pick) {
+        if (!lastSelectHex || lastSelectHex.col !== pick.col || lastSelectHex.row !== pick.row) {
+          const line = lastSelectHex ? computeLineHexes(lastSelectHex, pick) : [{ col: pick.col, row: pick.row }]
+          const dragMode: SelectionMode = activeSelectMode === 'subtract' ? 'subtract' : 'add'
+          selectionMask.applyHexes(line, dragMode)
+          lastSelectHex = pick
+          renderer.invalidateSelection()
+          stateRef.current.onSelectionChange()
+        }
       }
 
       const now = performance.now()
@@ -332,10 +581,103 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
       if (prevMode === 'paint') {
         lastPaintHex = null
-        if (strokePaintedCount > 0) {
-          stateRef.current.onStrokeEnd(strokePaintedCount)
+        const cmd = strokeBuilder?.build(strokeLabel) ?? null
+        strokeBuilder = null
+        if (cmd) {
+          stateRef.current.onCommitCommand(cmd, cmd.diffs[0].indices.length)
         }
-        strokePaintedCount = 0
+        return
+      }
+
+      if (prevMode === 'line' || prevMode === 'rect') {
+        const hexes = shapePreviewHexes
+        shapeStartHex = null
+        shapePreviewHexes = []
+        renderer.setPreviewHexes(null)
+
+        if (hexes.length > 0) {
+          const { activeLayer: layer, paintValue: value } = stateRef.current
+          const label = prevMode === 'line' ? `Line (${hexes.length} hexes)` : `Rectangle (${hexes.length} hexes)`
+          const res = paintHexList(store, layer, hexes, value, label, selectionMask)
+          if (res.command) {
+            for (let i = 0; i < res.touchedChunks.length; i++) {
+              const c = res.touchedChunks[i]
+              renderer.invalidateTile(c.layerId, c.cx, c.cy)
+            }
+            renderer.requestRender()
+            stateRef.current.onCommitCommand(res.command, res.changedCount)
+          }
+        }
+        return
+      }
+
+      if (prevMode === 'select-box') {
+        const start = selectStartWorld
+        selectStartWorld = null
+        renderer.setMarqueeRect(null)
+        const rect = canvas.getBoundingClientRect()
+        const end = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top)
+        if (!didDrag) {
+          const pick = renderer.pickHex(e.clientX - rect.left, e.clientY - rect.top)
+          renderer.setSelected(pick)
+          stateRef.current.onSelect(pick)
+          if (pick) {
+            selectionMask.applyHexes([{ col: pick.col, row: pick.row }], activeSelectMode)
+          } else if (activeSelectMode === 'replace') {
+            selectionMask.clear()
+          }
+          renderer.invalidateSelection()
+          stateRef.current.onSelectionChange()
+          return
+        }
+        if (start) {
+          const minX = Math.min(start.x, end.x)
+          const maxX = Math.max(start.x, end.x)
+          const minY = Math.min(start.y, end.y)
+          const maxY = Math.max(start.y, end.y)
+          const range = visibleOffsetRange(minX, minY, maxX, maxY, meta.cols, meta.rows, meta.orientation)
+          const matched: OffsetCoord[] = []
+          for (let row = range.row0; row <= range.row1; row++) {
+            for (let col = range.col0; col <= range.col1; col++) {
+              const w = offsetToWorld(col, row, meta.offset_layout)
+              if (w.x >= minX && w.x <= maxX && w.y >= minY && w.y <= maxY) {
+                matched.push({ col, row })
+              }
+            }
+          }
+          selectionMask.applyHexes(matched, activeSelectMode)
+          renderer.invalidateSelection()
+          stateRef.current.onSelectionChange()
+        }
+        return
+      }
+
+      if (prevMode === 'select-lasso') {
+        const poly = lassoPoints
+        lassoPoints = []
+        renderer.setLassoPolygon(null)
+        if (!didDrag || poly.length < 3) {
+          const rect = canvas.getBoundingClientRect()
+          const pick = renderer.pickHex(e.clientX - rect.left, e.clientY - rect.top)
+          renderer.setSelected(pick)
+          stateRef.current.onSelect(pick)
+          if (pick) {
+            selectionMask.applyHexes([{ col: pick.col, row: pick.row }], activeSelectMode)
+          } else if (activeSelectMode === 'replace') {
+            selectionMask.clear()
+          }
+          renderer.invalidateSelection()
+          stateRef.current.onSelectionChange()
+          return
+        }
+        selectionMask.selectPolygon(poly, meta.offset_layout, meta.orientation, activeSelectMode)
+        renderer.invalidateSelection()
+        stateRef.current.onSelectionChange()
+        return
+      }
+
+      if (prevMode === 'select-hex') {
+        lastSelectHex = null
         return
       }
 
@@ -348,7 +690,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     }
 
     const onPointerLeave = () => {
-      if (mode !== 'paint') {
+      if (mode === 'none') {
         renderer.setHovered(null)
         stateRef.current.onHover(null)
       }
@@ -374,7 +716,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       renderer.destroy()
       rendererRef.current = null
     }
-  }, [meta, store])
+  }, [meta, store, selectionMask])
 
   useEffect(() => {
     rendererRef.current?.setRenderLayers(renderLayers, false)
@@ -398,7 +740,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     ? 'cursor-grabbing'
     : spaceHeld
       ? 'cursor-grab'
-      : activeTool === 'select'
+      : activeTool === 'select' && selectSubMode === 'hex'
         ? 'cursor-default'
         : 'cursor-crosshair'
 

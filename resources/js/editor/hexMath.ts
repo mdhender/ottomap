@@ -236,3 +236,92 @@ export function hexDisk(
   }
   return out
 }
+
+const AXIAL_DIRS: readonly [number, number][] = [
+  [1, 0],
+  [1, -1],
+  [0, -1],
+  [-1, 0],
+  [-1, 1],
+  [0, 1],
+]
+
+/**
+ * Returns the valid offset neighbors (up to 6) of (col, row), respecting map bounds and X/Y wrapping.
+ */
+export function hexNeighbors(
+  col: number,
+  row: number,
+  cols: number,
+  rows: number,
+  layout: OffsetLayout,
+  wrapX: boolean,
+  wrapY: boolean
+): OffsetCoord[] {
+  const { q, r } = offsetToAxial(col, row, layout)
+  const out: OffsetCoord[] = []
+  for (let i = 0; i < 6; i++) {
+    let { col: nc, row: nr } = axialToOffset(q + AXIAL_DIRS[i][0], r + AXIAL_DIRS[i][1], layout)
+    if (wrapX) {
+      nc = ((nc % cols) + cols) % cols
+    } else if (nc < 0 || nc >= cols) {
+      continue
+    }
+    if (wrapY) {
+      nr = ((nr % rows) + rows) % rows
+    } else if (nr < 0 || nr >= rows) {
+      continue
+    }
+    out.push({ col: nc, row: nr })
+  }
+  return out
+}
+
+/**
+ * Returns all map hexes inside the offset bounding rectangle between (aCol, aRow) and (bCol, bRow).
+ */
+export function hexRect(
+  aCol: number,
+  aRow: number,
+  bCol: number,
+  bRow: number,
+  cols: number,
+  rows: number,
+  outlineOnly = false
+): OffsetCoord[] {
+  const minCol = Math.max(0, Math.min(aCol, bCol))
+  const maxCol = Math.min(cols - 1, Math.max(aCol, bCol))
+  const minRow = Math.max(0, Math.min(aRow, bRow))
+  const maxRow = Math.min(rows - 1, Math.max(aRow, bRow))
+  if (minCol > maxCol || minRow > maxRow) return []
+
+  const out: OffsetCoord[] = []
+  for (let row = minRow; row <= maxRow; row++) {
+    for (let col = minCol; col <= maxCol; col++) {
+      if (outlineOnly && row > minRow && row < maxRow && col > minCol && col < maxCol) {
+        continue
+      }
+      out.push({ col, row })
+    }
+  }
+  return out
+}
+
+/**
+ * Ray-casting point-in-polygon test in 2D world space.
+ */
+export function pointInPolygon(x: number, y: number, polygon: readonly WorldPoint[]): boolean {
+  const n = polygon.length
+  if (n < 3) return false
+  let inside = false
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = polygon[i].x
+    const yi = polygon[i].y
+    const xj = polygon[j].x
+    const yj = polygon[j].y
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) {
+      inside = !inside
+    }
+  }
+  return inside
+}
