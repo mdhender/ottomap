@@ -144,12 +144,37 @@ func seedFantasyWorldPreset(tx *sql.Tx, defaultElevation float64, defaultTerrain
 	}
 
 	views := []seedView{
-		{slug: "player", name: "Player", isDefault: true, config: `{"visible":["land_cover","hillshade","rivers","roads","settlements","labels","hex_outlines"]}`},
-		{slug: "physical", name: "Physical", config: `{"visible":["elevation","terrain","hillshade","rivers","hex_outlines"]}`},
-		{slug: "ecological", name: "Ecological", config: `{"visible":["biome","land_cover","precipitation"]}`},
-		{slug: "political", name: "Political", config: `{"visible":["terrain","borders","roads","settlements","labels"]}`},
-		{slug: "hydrological", name: "Hydrological", config: `{"visible":["elevation","flow_accum","drainage_basin","rivers"]}`},
-		{slug: "gamemaster", name: "Gamemaster", config: `{"visible":["land_cover","terrain","hillshade","rivers","roads","borders","settlements","labels","hex_outlines","hidden"]}`},
+		{
+			slug:      "player",
+			name:      "Player",
+			isDefault: true,
+			config:    `{"visible":["terrain","land_cover","hillshade","rivers","roads","settlements","labels","hex_outlines"],"opacity":{"land_cover":85,"hillshade":40,"rivers":100,"roads":100,"settlements":100,"labels":100}}`,
+		},
+		{
+			slug:   "physical",
+			name:   "Physical",
+			config: `{"visible":["elevation","terrain","hillshade","rivers","hex_outlines"],"opacity":{"terrain":45,"elevation":100,"hillshade":50,"rivers":100}}`,
+		},
+		{
+			slug:   "ecological",
+			name:   "Ecological",
+			config: `{"visible":["biome","land_cover","precipitation","rivers"],"opacity":{"biome":90,"land_cover":50,"precipitation":35,"rivers":85}}`,
+		},
+		{
+			slug:   "political",
+			name:   "Political",
+			config: `{"visible":["terrain","borders","roads","settlements","labels"],"opacity":{"terrain":75,"borders":100,"roads":90,"settlements":100,"labels":100}}`,
+		},
+		{
+			slug:   "hydrological",
+			name:   "Hydrological",
+			config: `{"visible":["elevation","flow_accum","drainage_basin","rivers","vertices"],"opacity":{"elevation":85,"flow_accum":70,"drainage_basin":40,"rivers":100,"vertices":100}}`,
+		},
+		{
+			slug:   "gamemaster",
+			name:   "Gamemaster",
+			config: `{"visible":["land_cover","terrain","hillshade","rivers","roads","borders","vertices","settlements","labels","hex_outlines"],"opacity":{"terrain":100,"land_cover":65,"hillshade":35,"rivers":100,"roads":100,"borders":100,"vertices":90,"settlements":100,"labels":100}}`,
+		},
 	}
 
 	for _, v := range views {
@@ -163,6 +188,10 @@ func seedFantasyWorldPreset(tx *sql.Tx, defaultElevation float64, defaultTerrain
 		); err != nil {
 			return err
 		}
+	}
+
+	if err := seedDefaultSymbols(tx); err != nil {
+		return err
 	}
 
 	return nil

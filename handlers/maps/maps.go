@@ -214,11 +214,40 @@ func Show(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	if err := doc.EnsureDefaultSymbols(); err != nil {
+		return web.Fail(err)
+	}
+	symbols, err := doc.Symbols()
+	if err != nil {
+		return web.Fail(err)
+	}
+	edges, err := doc.Edges()
+	if err != nil {
+		return web.Fail(err)
+	}
+	vertices, err := doc.Vertices()
+	if err != nil {
+		return web.Fail(err)
+	}
+	points, err := doc.Points()
+	if err != nil {
+		return web.Fail(err)
+	}
+	paths, err := doc.Paths()
+	if err != nil {
+		return web.Fail(err)
+	}
+
 	return inertia.Render("Maps/Show", inertia.Props{
-		"slug":   slug,
-		"meta":   doc.Meta(),
-		"layers": layerPayloads,
-		"views":  views,
+		"slug":     slug,
+		"meta":     doc.Meta(),
+		"layers":   layerPayloads,
+		"views":    views,
+		"symbols":  symbols,
+		"edges":    edges,
+		"vertices": vertices,
+		"points":   points,
+		"paths":    paths,
 	})
 }
 

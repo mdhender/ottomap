@@ -9,7 +9,13 @@ import (
 	"app/handlers/categories"
 	"app/handlers/chunks"
 	"app/handlers/compactions"
+	"app/handlers/edges"
 	"app/handlers/layers"
+	"app/handlers/paths"
+	"app/handlers/points"
+	"app/handlers/symbols"
+	"app/handlers/vertices"
+	"app/handlers/views"
 )
 
 func API(route *routing.Router, cfg *config.Config) {
@@ -24,6 +30,33 @@ func API(route *routing.Router, cfg *config.Config) {
 	route.Post("/maps/{map}/layers/{layer}/categories", categories.Store)
 	route.Patch("/maps/{map}/layers/{layer}/categories/{code}", categories.Update)
 	route.Delete("/maps/{map}/layers/{layer}/categories/{code}", categories.Destroy)
+
+	route.Post("/maps/{map}/views", views.Store)
+	route.Patch("/maps/{map}/views/{view}", views.Update)
+	route.Delete("/maps/{map}/views/{view}", views.Destroy)
+
+	route.Get("/maps/{map}/edges", edges.Index)
+	route.Post("/maps/{map}/edges", edges.Store)
+	route.Patch("/maps/{map}/edges/{edge}", edges.Update)
+	route.Delete("/maps/{map}/edges/{edge}", edges.Destroy)
+
+	route.Get("/maps/{map}/vertices", vertices.Index)
+	route.Post("/maps/{map}/vertices", vertices.Store)
+	route.Delete("/maps/{map}/vertices/{vertex}", vertices.Destroy)
+
+	route.Get("/maps/{map}/points", points.Index)
+	route.Post("/maps/{map}/points", points.Store)
+	route.Patch("/maps/{map}/points/{point}", points.Update)
+	route.Delete("/maps/{map}/points/{point}", points.Destroy)
+
+	route.Get("/maps/{map}/paths", paths.Index)
+	route.Post("/maps/{map}/paths", paths.Store)
+	route.Patch("/maps/{map}/paths/{path}", paths.Update)
+	route.Delete("/maps/{map}/paths/{path}", paths.Destroy)
+
+	route.Get("/maps/{map}/symbols", symbols.Index)
+	route.Post("/maps/{map}/symbols", symbols.Store)
+	route.Delete("/maps/{map}/symbols/{symbol}", symbols.Destroy)
 
 	route.Post("/maps/{map}/compact", compactions.Store)
 }

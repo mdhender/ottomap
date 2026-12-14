@@ -8,6 +8,9 @@ import {
   offsetToAxial,
   offsetToWorld,
   visibleOffsetRange,
+  worldToHexOffset,
+  type CanonicalEdge,
+  type CanonicalVertex,
   type OffsetCoord,
   type WorldPoint,
 } from '../editor/hexMath'
@@ -17,13 +20,28 @@ import type { SelectionMask, SelectionMode } from '../editor/selection'
 import {
   CanvasRenderer,
   type BenchmarkReport,
+  type FeatureScene,
   type FrameStats,
   type HexPick,
   type RenderLayerSpec,
 } from '../renderer/CanvasRenderer'
-import type { LayerPayload, MapMeta } from '../types/map'
+import type { LayerPayload, MapMeta, MapPoint, PathWaypoint } from '../types/map'
 
-export type EditorToolId = 'select' | 'pencil' | 'brush' | 'fill' | 'line' | 'rect' | 'erase' | 'sample' | 'measure'
+export type EditorToolId =
+  | 'select'
+  | 'pencil'
+  | 'brush'
+  | 'fill'
+  | 'line'
+  | 'rect'
+  | 'erase'
+  | 'sample'
+  | 'river'
+  | 'border'
+  | 'vertex'
+  | 'road'
+  | 'point'
+  | 'measure'
 export type SelectSubMode = 'hex' | 'box' | 'lasso' | 'contiguous'
 
 export interface MapCanvasHandle {
@@ -49,6 +67,10 @@ interface MapCanvasProps {
   rectOutlineOnly: boolean
   paintValue: number
   showOutlines: boolean
+  featureScene: FeatureScene
+  draftPathWaypoints: readonly PathWaypoint[]
+  selectedHex: HexPick | null
+  selectedPointId: number | null
   onHover: (pick: HexPick | null) => void
   onSelect: (pick: HexPick | null) => void
   onSelectionChange: () => void
@@ -56,6 +78,11 @@ interface MapCanvasProps {
   onCommitCommand: (command: HistoryCommand, changedCount: number) => void
   onLockedAttempt: () => void
   onStats: (stats: FrameStats) => void
+  onEdgeAction: (edge: CanonicalEdge, remove: boolean) => void
+  onVertexAction: (vertex: CanonicalVertex, remove: boolean) => void
+  onRoadWaypointAdd: (waypoint: PathWaypoint) => void
+  onRoadFinish: () => void
+  onPointClick: (pick: HexPick, offsetX: number, offsetY: number, hitPoint: MapPoint | null) => void
 }
 
 function selectionModeFromEvent(e: PointerEvent): SelectionMode {
@@ -77,6 +104,10 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     rectOutlineOnly,
     paintValue,
     showOutlines,
+    featureScene,
+    draftPathWaypoints,
+    selectedHex,
+    selectedPointId,
     onHover,
     onSelect,
     onSelectionChange,
@@ -84,6 +115,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     onCommitCommand,
     onLockedAttempt,
     onStats,
+    onEdgeAction,
+    onVertexAction,
+    onRoadWaypointAdd,
+    onRoadFinish,
+    onPointClick,
   },
   ref
 ) {
@@ -103,6 +139,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     rectOutlineOnly,
     paintValue,
     spaceHeld,
+    featureScene,
     onHover,
     onSelect,
     onSelectionChange,
@@ -110,6 +147,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     onCommitCommand,
     onLockedAttempt,
     onStats,
+    onEdgeAction,
+    onVertexAction,
+    onRoadWaypointAdd,
+    onRoadFinish,
+    onPointClick,
   })
   stateRef.current = {
     activeLayer,
@@ -120,6 +162,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     rectOutlineOnly,
     paintValue,
     spaceHeld,
+    featureScene,
     onHover,
     onSelect,
     onSelectionChange,
@@ -127,6 +170,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     onCommitCommand,
     onLockedAttempt,
     onStats,
+    onEdgeAction,
+    onVertexAction,
+    onRoadWaypointAdd,
+    onRoadFinish,
+    onPointClick,
   }
 
   useImperativeHandle(ref, () => ({
@@ -187,6 +235,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
     const renderer = new CanvasRenderer(canvas, meta, store, stateRef.current.renderLayers)
     renderer.setSelectionMask(selectionMask)
+    renderer.setFeatureScene(stateRef.current.featureScene)
     rendererRef.current = renderer
 
     let lastStatsEmit = 0
@@ -221,7 +270,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       e.preventDefault()
     }
 
-    type DragMode = 'none' | 'pan' | 'paint' | 'line' | 'rect' | 'select-hex' | 'select-box' | 'select-lasso'
+    type DragMode = 'none' | 'pan' | 'paint' | 'line' | 'rect' | 'select-hex' | 'select-box' | 'select-lasso' | 'edge-draw'
     let mode: DragMode = 'none'
     let didDrag = false
     let startX = 0
@@ -230,6 +279,8 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     let lastY = 0
     let lastHoverEmit = 0
     let lastPaintHex: HexPick | null = null
+    let lastEdgeKey: string | null = null
+    let edgeRemoveMode = false
     let strokeBuilder: StrokeDiffBuilder | null = null
     let strokeLabel = 'Paint'
 
@@ -416,11 +467,68 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
           renderer.invalidateSelection()
           stateRef.current.onSelectionChange()
         } else if (activeSelectMode === 'replace') {
+          renderer.setSelected(null)
+          stateRef.current.onSelect(null)
           if (selectionMask.clear()) {
             renderer.invalidateSelection()
             stateRef.current.onSelectionChange()
           }
         }
+        return
+      }
+
+      // Feature tools: River & Border (canonical edges)
+      if (tool === 'river' || tool === 'border') {
+        const edgePick = renderer.pickEdge(sx, sy)
+        if (!edgePick) return
+        mode = 'edge-draw'
+        edgeRemoveMode = e.altKey
+        lastEdgeKey = `${edgePick.q},${edgePick.r},${edgePick.dir}`
+        renderer.setHoveredEdge(edgePick)
+        stateRef.current.onEdgeAction({ q: edgePick.q, r: edgePick.r, dir: edgePick.dir }, edgeRemoveMode)
+        canvas.setPointerCapture(e.pointerId)
+        return
+      }
+
+      // Feature tool: Vertex (canonical corner)
+      if (tool === 'vertex') {
+        const vertexPick = renderer.pickVertex(sx, sy)
+        if (!vertexPick) return
+        renderer.setHoveredVertex(vertexPick)
+        stateRef.current.onVertexAction({ q: vertexPick.q, r: vertexPick.r, corner: vertexPick.corner }, e.altKey)
+        return
+      }
+
+      // Feature tool: Road / Path (click hexes to add waypoints)
+      if (tool === 'road') {
+        const pick = renderer.pickHex(sx, sy)
+        if (!pick) return
+        const w = renderer.screenToWorld(sx, sy)
+        const off = worldToHexOffset(w.x, w.y, pick.col, pick.row, meta.offset_layout)
+        stateRef.current.onRoadWaypointAdd({
+          q: pick.q,
+          r: pick.r,
+          offset_x: Math.round(off.offset_x * 100) / 100,
+          offset_y: Math.round(off.offset_y * 100) / 100,
+        })
+        return
+      }
+
+      // Feature tool: Point / Settlement (click to place or select existing)
+      if (tool === 'point') {
+        const hitPt = renderer.pickPoint(sx, sy)
+        const pick = renderer.pickHex(sx, sy)
+        if (!pick) return
+        const w = renderer.screenToWorld(sx, sy)
+        const off = worldToHexOffset(w.x, w.y, pick.col, pick.row, meta.offset_layout)
+        renderer.setSelected(pick)
+        stateRef.current.onSelect(pick)
+        stateRef.current.onPointClick(
+          pick,
+          Math.round(off.offset_x * 100) / 100,
+          Math.round(off.offset_y * 100) / 100,
+          hitPt
+        )
         return
       }
 
@@ -534,6 +642,26 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
       const pick = renderer.pickHex(sx, sy)
       renderer.setHovered(pick)
+
+      const curTool = stateRef.current.activeTool
+      if (curTool === 'river' || curTool === 'border') {
+        const edgePick = renderer.pickEdge(sx, sy)
+        renderer.setHoveredEdge(edgePick)
+        renderer.setHoveredVertex(null)
+        if (mode === 'edge-draw' && edgePick) {
+          const key = `${edgePick.q},${edgePick.r},${edgePick.dir}`
+          if (key !== lastEdgeKey) {
+            lastEdgeKey = key
+            stateRef.current.onEdgeAction({ q: edgePick.q, r: edgePick.r, dir: edgePick.dir }, edgeRemoveMode)
+          }
+        }
+      } else if (curTool === 'vertex') {
+        renderer.setHoveredEdge(null)
+        renderer.setHoveredVertex(renderer.pickVertex(sx, sy))
+      } else {
+        renderer.setHoveredEdge(null)
+        renderer.setHoveredVertex(null)
+      }
 
       if (mode === 'paint' && pick) {
         paintToPick(pick)
@@ -676,6 +804,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         return
       }
 
+      if (prevMode === 'edge-draw') {
+        lastEdgeKey = null
+        return
+      }
+
       if (prevMode === 'select-hex') {
         lastSelectHex = null
         return
@@ -692,7 +825,15 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     const onPointerLeave = () => {
       if (mode === 'none') {
         renderer.setHovered(null)
+        renderer.setHoveredEdge(null)
+        renderer.setHoveredVertex(null)
         stateRef.current.onHover(null)
+      }
+    }
+
+    const onDoubleClick = () => {
+      if (stateRef.current.activeTool === 'road') {
+        stateRef.current.onRoadFinish()
       }
     }
 
@@ -703,6 +844,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     canvas.addEventListener('pointerup', onPointerUp)
     canvas.addEventListener('pointercancel', onPointerUp)
     canvas.addEventListener('pointerleave', onPointerLeave)
+    canvas.addEventListener('dblclick', onDoubleClick)
 
     return () => {
       ro.disconnect()
@@ -713,6 +855,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       canvas.removeEventListener('pointerup', onPointerUp)
       canvas.removeEventListener('pointercancel', onPointerUp)
       canvas.removeEventListener('pointerleave', onPointerLeave)
+      canvas.removeEventListener('dblclick', onDoubleClick)
       renderer.destroy()
       rendererRef.current = null
     }
@@ -725,6 +868,22 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   useEffect(() => {
     rendererRef.current?.setShowOutlines(showOutlines)
   }, [showOutlines])
+
+  useEffect(() => {
+    rendererRef.current?.setFeatureScene(featureScene)
+  }, [featureScene])
+
+  useEffect(() => {
+    rendererRef.current?.setDraftPathWaypoints(draftPathWaypoints.length > 0 ? draftPathWaypoints : null)
+  }, [draftPathWaypoints])
+
+  useEffect(() => {
+    rendererRef.current?.setSelected(selectedHex)
+  }, [selectedHex])
+
+  useEffect(() => {
+    rendererRef.current?.setSelectedPointId(selectedPointId)
+  }, [selectedPointId])
 
   useEffect(() => {
     const previewR =

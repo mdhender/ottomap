@@ -325,3 +325,261 @@ export function pointInPolygon(x: number, y: number, polygon: readonly WorldPoin
   }
   return inside
 }
+
+export interface CanonicalEdge {
+  q: number
+  r: number
+  dir: number // 0, 1, or 2
+}
+
+export interface CanonicalVertex {
+  q: number
+  r: number
+  corner: number // 0 or 1 (matches hexg wire slot: local corner 4 or 5)
+}
+
+export interface EdgePick extends CanonicalEdge {
+  a: WorldPoint
+  b: WorldPoint
+  distance: number
+}
+
+export interface VertexPick extends CanonicalVertex {
+  pos: WorldPoint
+  distance: number
+}
+
+function compareAxial(a: AxialCoord, b: AxialCoord): number {
+  if (a.r !== b.r) return a.r < b.r ? -1 : 1
+  if (a.q !== b.q) return a.q < b.q ? -1 : 1
+  return 0
+}
+
+export function axialNeighbor(q: number, r: number, dir: number): AxialCoord {
+  const d = ((dir % 6) + 6) % 6
+  return { q: q + AXIAL_DIRS[d][0], r: r + AXIAL_DIRS[d][1] }
+}
+
+/**
+ * Canonicalizes any hex edge (q, r, dir 0..5) to its unique canonical owner with dir in 0..2.
+ * Matches github.com/maloquacious/hexg's Hex.Edge(dir) exactly.
+ */
+export function canonicalEdge(q: number, r: number, dir: number): CanonicalEdge {
+  const d = ((dir % 6) + 6) % 6
+  if (d >= 3) {
+    const n = axialNeighbor(q, r, d)
+    return { q: n.q, r: n.r, dir: d - 3 }
+  }
+  return { q, r, dir: d }
+}
+
+export function edgeBetweenAxial(a: AxialCoord, b: AxialCoord): CanonicalEdge | null {
+  const dq = b.q - a.q
+  const dr = b.r - a.r
+  for (let d = 0; d < 6; d++) {
+    if (AXIAL_DIRS[d][0] === dq && AXIAL_DIRS[d][1] === dr) {
+      return canonicalEdge(a.q, a.r, d)
+    }
+  }
+  return null
+}
+
+/**
+ * Returns the 2 axial hexes incident to a canonical edge (owner and neighbor across dir).
+ */
+export function edgeIncidentHexes(edge: CanonicalEdge): [AxialCoord, AxialCoord] {
+  return [
+    { q: edge.q, r: edge.r },
+    axialNeighbor(edge.q, edge.r, edge.dir),
+  ]
+}
+
+// Maps direction 0..5 to the pair of corner indices in FLAT_CORNERS / POINTY_CORNERS.
+const FLAT_DIR_CORNERS: readonly [number, number][] = [
+  [0, 1], // dir 0 (+1, 0): SE
+  [5, 0], // dir 1 (+1, -1): NE
+  [4, 5], // dir 2 (0, -1): N
+  [3, 4], // dir 3 (-1, 0): NW
+  [2, 3], // dir 4 (-1, +1): SW
+  [1, 2], // dir 5 (0, +1): S
+]
+
+const POINTY_DIR_CORNERS: readonly [number, number][] = [
+  [5, 0], // dir 0 (+1, 0): E
+  [4, 5], // dir 1 (+1, -1): NE
+  [3, 4], // dir 2 (0, -1): NW
+  [2, 3], // dir 3 (-1, 0): W
+  [1, 2], // dir 4 (-1, +1): SW
+  [0, 1], // dir 5 (0, +1): SE
+]
+
+export function axialToWorld(q: number, r: number, layout: OffsetLayout): WorldPoint {
+  const { col, row } = axialToOffset(q, r, layout)
+  return offsetToWorld(col, row, layout)
+}
+
+/**
+ * Returns the world-space endpoints [a, b] of edge (q, r, dir) for the given offset layout.
+ */
+export function edgeWorldEndpoints(
+  q: number,
+  r: number,
+  dir: number,
+  layout: OffsetLayout
+): [WorldPoint, WorldPoint] {
+  const center = axialToWorld(q, r, layout)
+  const isFlat = layout === 'odd-q' || layout === 'even-q'
+  const corners = isFlat ? FLAT_CORNERS : POINTY_CORNERS
+  const d = ((dir % 6) + 6) % 6
+  const [c0, c1] = isFlat ? FLAT_DIR_CORNERS[d] : POINTY_DIR_CORNERS[d]
+  return [
+    { x: center.x + corners[c0][0], y: center.y + corners[c0][1] },
+    { x: center.x + corners[c1][0], y: center.y + corners[c1][1] },
+  ]
+}
+
+/**
+ * Canonicalizes the vertex shared by (q, r), neighbor(localCorner), and neighbor(localCorner + 1)
+ * into canonical (q, r, slot 0..1) matching github.com/maloquacious/hexg's Hex.Vertex.
+ */
+export function canonicalVertex(q: number, r: number, localCorner: number): CanonicalVertex {
+  const c = ((localCorner % 6) + 6) % 6
+  const h0: AxialCoord = { q, r }
+  const h1 = axialNeighbor(q, r, c)
+  const h2 = axialNeighbor(q, r, (c + 1) % 6)
+  const hexes = [h0, h1, h2]
+  let owner = h0
+  for (let i = 1; i < 3; i++) {
+    if (compareAxial(hexes[i], owner) < 0) {
+      owner = hexes[i]
+    }
+  }
+  const n0 = axialNeighbor(owner.q, owner.r, 0)
+  const hasN0 = hexes.some((h) => h.q === n0.q && h.r === n0.r)
+  return { q: owner.q, r: owner.r, corner: hasN0 ? 1 : 0 }
+}
+
+/**
+ * Returns the 3 axial hexes incident to a canonical vertex (slot 0 = local corner 4, slot 1 = local corner 5).
+ */
+export function vertexIncidentHexes(v: CanonicalVertex): [AxialCoord, AxialCoord, AxialCoord] {
+  const localCorner = v.corner + 4
+  return [
+    { q: v.q, r: v.r },
+    axialNeighbor(v.q, v.r, localCorner),
+    axialNeighbor(v.q, v.r, (localCorner + 1) % 6),
+  ]
+}
+
+/**
+ * Returns the world-space position of canonical vertex (q, r, slot 0..1).
+ */
+export function vertexWorldPosition(
+  q: number,
+  r: number,
+  cornerSlot: number,
+  layout: OffsetLayout
+): WorldPoint {
+  const center = axialToWorld(q, r, layout)
+  const isFlat = layout === 'odd-q' || layout === 'even-q'
+  const corners = isFlat ? FLAT_CORNERS : POINTY_CORNERS
+  // Slot 0 = local corner 4 (between dir 4 & dir 5); Slot 1 = local corner 5 (between dir 5 & dir 0).
+  const cornerIdx = isFlat ? (cornerSlot === 0 ? 2 : 1) : cornerSlot === 0 ? 1 : 0
+  return {
+    x: center.x + corners[cornerIdx][0],
+    y: center.y + corners[cornerIdx][1],
+  }
+}
+
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax
+  const dy = by - ay
+  const lenSq = dx * dx + dy * dy
+  if (lenSq === 0) return Math.hypot(px - ax, py - ay)
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq))
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+/**
+ * Picks the canonical edge nearest to world coordinate (wx, wy).
+ */
+export function pickNearestEdge(
+  wx: number,
+  wy: number,
+  layout: OffsetLayout,
+  cols: number,
+  rows: number
+): EdgePick | null {
+  const { col, row } = worldToOffset(wx, wy, layout)
+  if (col < 0 || col >= cols || row < 0 || row >= rows) return null
+  const { q, r } = offsetToAxial(col, row, layout)
+
+  let best: EdgePick | null = null
+  for (let d = 0; d < 6; d++) {
+    const [a, b] = edgeWorldEndpoints(q, r, d, layout)
+    const dist = distToSegment(wx, wy, a.x, a.y, b.x, b.y)
+    if (!best || dist < best.distance) {
+      const ce = canonicalEdge(q, r, d)
+      const [ca, cb] = edgeWorldEndpoints(ce.q, ce.r, ce.dir, layout)
+      best = { q: ce.q, r: ce.r, dir: ce.dir, a: ca, b: cb, distance: dist }
+    }
+  }
+  return best
+}
+
+/**
+ * Picks the canonical vertex nearest to world coordinate (wx, wy).
+ */
+export function pickNearestVertex(
+  wx: number,
+  wy: number,
+  layout: OffsetLayout,
+  cols: number,
+  rows: number
+): VertexPick | null {
+  const { col, row } = worldToOffset(wx, wy, layout)
+  if (col < 0 || col >= cols || row < 0 || row >= rows) return null
+  const { q, r } = offsetToAxial(col, row, layout)
+
+  let best: VertexPick | null = null
+  for (let c = 0; c < 6; c++) {
+    const cv = canonicalVertex(q, r, c)
+    const pos = vertexWorldPosition(cv.q, cv.r, cv.corner, layout)
+    const dist = Math.hypot(wx - pos.x, wy - pos.y)
+    if (!best || dist < best.distance) {
+      best = { q: cv.q, r: cv.r, corner: cv.corner, pos, distance: dist }
+    }
+  }
+  return best
+}
+
+/**
+ * Converts a world point inside hex (col, row) to normalized [-1, 1] offsets within the hex.
+ */
+export function worldToHexOffset(
+  wx: number,
+  wy: number,
+  col: number,
+  row: number,
+  layout: OffsetLayout
+): { offset_x: number; offset_y: number } {
+  const center = offsetToWorld(col, row, layout)
+  return {
+    offset_x: Math.max(-1, Math.min(1, wx - center.x)),
+    offset_y: Math.max(-1, Math.min(1, wy - center.y)),
+  }
+}
+
+/**
+ * Converts axial (q, r) + normalized [-1, 1] offsets to world coordinates.
+ */
+export function hexOffsetToWorld(
+  q: number,
+  r: number,
+  offsetX: number,
+  offsetY: number,
+  layout: OffsetLayout
+): WorldPoint {
+  const center = axialToWorld(q, r, layout)
+  return { x: center.x + offsetX, y: center.y + offsetY }
+}

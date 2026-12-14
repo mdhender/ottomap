@@ -71,3 +71,78 @@ export interface MapView {
   is_default: boolean
   config_json: string
 }
+
+export interface ViewConfig {
+  visible: string[]
+  opacity?: Record<string, number>
+}
+
+export type EdgeKind = 'river' | 'border' | 'wall' | 'cliff'
+
+export interface MapEdge {
+  id: number
+  q: number
+  r: number
+  dir: number // canonical 0..2
+  kind: EdgeKind
+  name: string
+  width: number
+  is_locked: boolean
+  properties_json: string
+}
+
+export type VertexKind = 'junction' | 'outlet' | 'marker'
+
+export interface MapVertex {
+  id: number
+  q: number
+  r: number
+  corner: number // canonical slot 0..1
+  kind: VertexKind
+  name: string
+  properties_json: string
+}
+
+export type SymbolCategory = 'settlement' | 'landmark' | 'resource' | 'decor'
+
+export interface MapSymbol {
+  id: number
+  slug: string
+  name: string
+  category: SymbolCategory
+  svg_content: string
+  default_scale: number
+  anchor_x: number
+  anchor_y: number
+}
+
+export interface MapPoint {
+  id: number
+  q: number
+  r: number
+  offset_x: number
+  offset_y: number
+  kind: string
+  name: string
+  symbol_id: number | null
+  layer_id: number | null
+  properties_json: string
+}
+
+export type PathKind = 'road' | 'trade_route' | 'trail'
+
+export interface PathWaypoint {
+  q: number
+  r: number
+  offset_x: number
+  offset_y: number
+}
+
+export interface MapPath {
+  id: number
+  kind: PathKind
+  name: string
+  layer_id: number | null
+  waypoints_json: string
+  properties_json: string
+}

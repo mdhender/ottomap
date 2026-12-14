@@ -1,4 +1,13 @@
-import type { LayerPayload, MapMeta } from '../types/map'
+import type {
+  LayerPayload,
+  MapEdge,
+  MapMeta,
+  MapPath,
+  MapPoint,
+  MapSymbol,
+  MapVertex,
+  PathWaypoint,
+} from '../types/map'
 import type { ChunkStore } from '../editor/chunkStore'
 import type { SelectionMask } from '../editor/selection'
 import {
@@ -7,12 +16,19 @@ import {
   POINTY_CORNERS,
   SQRT3,
   chunkKey,
+  edgeWorldEndpoints,
+  hexOffsetToWorld,
   mapWorldBounds,
   offsetToAxial,
   offsetToWorld,
+  pickNearestEdge,
+  pickNearestVertex,
+  vertexWorldPosition,
   visibleOffsetRange,
   worldToOffset,
+  type EdgePick,
   type OffsetCoord,
+  type VertexPick,
   type WorldPoint,
 } from '../editor/hexMath'
 
@@ -50,6 +66,30 @@ export interface BenchmarkReport {
 export interface RenderLayerSpec {
   layer: LayerPayload
   opacity: number // 0..1
+}
+
+export interface FeatureVisibility {
+  rivers: boolean
+  borders: boolean
+  roads: boolean
+  vertices: boolean
+  settlements: boolean
+  labels: boolean
+  riversOpacity: number
+  bordersOpacity: number
+  roadsOpacity: number
+  verticesOpacity: number
+  settlementsOpacity: number
+  labelsOpacity: number
+}
+
+export interface FeatureScene {
+  edges: readonly MapEdge[]
+  vertices: readonly MapVertex[]
+  points: readonly MapPoint[]
+  paths: readonly MapPath[]
+  symbols: readonly MapSymbol[]
+  visibility: FeatureVisibility
 }
 
 type NumericRampKind = 'none' | 'elevation' | 'temperature' | 'precipitation' | 'percent' | 'generic'
@@ -175,6 +215,14 @@ export class CanvasRenderer {
   private previewHexes: readonly OffsetCoord[] | null = null
   private lassoPolygon: readonly WorldPoint[] | null = null
   private marqueeRect: { x0: number; y0: number; x1: number; y1: number } | null = null
+
+  private featureScene: FeatureScene | null = null
+  private readonly symbolImgCache = new Map<number, { svg: string; img: HTMLImageElement; ready: boolean }>()
+  private readonly parsedPathCache = new Map<number, { raw: string; waypoints: PathWaypoint[] }>()
+  private hoveredEdge: EdgePick | null = null
+  private hoveredVertex: VertexPick | null = null
+  private draftPathWaypoints: readonly PathWaypoint[] | null = null
+  private selectedPointId: number | null = null
 
   private camera: CameraState = { x: 0, y: 0, scale: 16 }
   private width = 1
@@ -307,6 +355,78 @@ export class CanvasRenderer {
   setMarqueeRect(rect: { x0: number; y0: number; x1: number; y1: number } | null): void {
     this.marqueeRect = rect
     this.requestRender()
+  }
+
+  setFeatureScene(scene: FeatureScene): void {
+    this.featureScene = scene
+    this.syncSymbolImages(scene.symbols)
+    this.requestRender()
+  }
+
+  setHoveredEdge(edge: EdgePick | null): void {
+    if (
+      this.hoveredEdge?.q === edge?.q &&
+      this.hoveredEdge?.r === edge?.r &&
+      this.hoveredEdge?.dir === edge?.dir
+    ) {
+      return
+    }
+    this.hoveredEdge = edge
+    this.requestRender()
+  }
+
+  setHoveredVertex(vertex: VertexPick | null): void {
+    if (
+      this.hoveredVertex?.q === vertex?.q &&
+      this.hoveredVertex?.r === vertex?.r &&
+      this.hoveredVertex?.corner === vertex?.corner
+    ) {
+      return
+    }
+    this.hoveredVertex = vertex
+    this.requestRender()
+  }
+
+  setDraftPathWaypoints(waypoints: readonly PathWaypoint[] | null): void {
+    this.draftPathWaypoints = waypoints
+    this.requestRender()
+  }
+
+  setSelectedPointId(id: number | null): void {
+    if (this.selectedPointId === id) return
+    this.selectedPointId = id
+    this.requestRender()
+  }
+
+  pickEdge(screenX: number, screenY: number): EdgePick | null {
+    const w = this.screenToWorld(screenX, screenY)
+    return pickNearestEdge(w.x, w.y, this.meta.offset_layout, this.meta.cols, this.meta.rows)
+  }
+
+  pickVertex(screenX: number, screenY: number): VertexPick | null {
+    const w = this.screenToWorld(screenX, screenY)
+    return pickNearestVertex(w.x, w.y, this.meta.offset_layout, this.meta.cols, this.meta.rows)
+  }
+
+  pickPoint(screenX: number, screenY: number): MapPoint | null {
+    if (!this.featureScene || !this.featureScene.visibility.settlements) return null
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const hitRadius = Math.max(12, Math.min(24, scale * 0.65))
+    let best: MapPoint | null = null
+    let bestDist = hitRadius
+    for (const pt of this.featureScene.points) {
+      const w = hexOffsetToWorld(pt.q, pt.r, pt.offset_x, pt.offset_y, this.meta.offset_layout)
+      const sx = (w.x - this.camera.x) * scale + halfW
+      const sy = (w.y - this.camera.y) * scale + halfH
+      const d = Math.hypot(screenX - sx, screenY - sy)
+      if (d < bestDist) {
+        bestDist = d
+        best = pt
+      }
+    }
+    return best
   }
 
   panBy(dxCss: number, dyCss: number): void {
@@ -503,6 +623,11 @@ export class CanvasRenderer {
     }
     ctx.globalAlpha = 1
 
+    // Passes 5-8: First-class vector features (rivers, paths/roads, borders, vertices, SVG symbols, labels)
+    if (this.featureScene) {
+      this.renderFeatures(this.featureScene)
+    }
+
     // Pass 10: Selection mask, tool previews, and hover/inspected hex highlighting
     if (this.selectionMask && !this.selectionMask.isEmpty()) {
       if (this.camera.scale < 4.5) {
@@ -532,6 +657,16 @@ export class CanvasRenderer {
     }
     if (this.selected) {
       this.drawHexOutline(this.selected.col, this.selected.row, '#38bdf8', 2.5)
+    }
+
+    if (this.hoveredEdge) {
+      this.drawEdgeHighlight(this.hoveredEdge)
+    }
+    if (this.hoveredVertex) {
+      this.drawVertexHighlight(this.hoveredVertex)
+    }
+    if (this.draftPathWaypoints && this.draftPathWaypoints.length > 0) {
+      this.drawDraftPath(this.draftPathWaypoints)
     }
 
     const renderMs = performance.now() - t0
@@ -1013,6 +1148,380 @@ export class CanvasRenderer {
     ctx.lineWidth = 1.5
     ctx.setLineDash([5, 4])
     ctx.strokeRect(x, y, w, h)
+    ctx.restore()
+  }
+
+  private syncSymbolImages(symbols: readonly MapSymbol[]): void {
+    for (const sym of symbols) {
+      const existing = this.symbolImgCache.get(sym.id)
+      if (existing && existing.svg === sym.svg_content) continue
+      const img = new Image()
+      const entry = { svg: sym.svg_content, img, ready: false }
+      this.symbolImgCache.set(sym.id, entry)
+      img.onload = () => {
+        entry.ready = true
+        this.requestRender()
+      }
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sym.svg_content)}`
+    }
+  }
+
+  private getPathWaypoints(p: MapPath): PathWaypoint[] {
+    const cached = this.parsedPathCache.get(p.id)
+    if (cached && cached.raw === p.waypoints_json) return cached.waypoints
+    try {
+      const parsed = JSON.parse(p.waypoints_json) as PathWaypoint[]
+      const list = Array.isArray(parsed) ? parsed : []
+      this.parsedPathCache.set(p.id, { raw: p.waypoints_json, waypoints: list })
+      return list
+    } catch {
+      return []
+    }
+  }
+
+  private renderFeatures(scene: FeatureScene): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const camX = this.camera.x
+    const camY = this.camera.y
+    const layout = this.meta.offset_layout
+    const vis = scene.visibility
+
+    const toScreenX = (wx: number) => (wx - camX) * scale + halfW
+    const toScreenY = (wy: number) => (wy - camY) * scale + halfH
+
+    // Pass 5a: Rivers (canonical edges with kind === 'river')
+    if (vis.rivers && vis.riversOpacity > 0.001 && scene.edges.length > 0) {
+      ctx.save()
+      ctx.globalAlpha = vis.riversOpacity
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      for (const edge of scene.edges) {
+        if (edge.kind !== 'river') continue
+        const [a, b] = edgeWorldEndpoints(edge.q, edge.r, edge.dir, layout)
+        const ax = toScreenX(a.x)
+        const ay = toScreenY(a.y)
+        const bx = toScreenX(b.x)
+        const by = toScreenY(b.y)
+        if (Math.max(ax, bx) < -30 || Math.min(ax, bx) > this.width + 30) continue
+        if (Math.max(ay, by) < -30 || Math.min(ay, by) > this.height + 30) continue
+
+        const baseW = Math.max(1.5, scale * 0.14 * Math.max(0.5, edge.width))
+        // Subtle dark casing + vivid river core
+        ctx.strokeStyle = 'rgba(12, 74, 110, 0.85)'
+        ctx.lineWidth = baseW + 1.5
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(bx, by)
+        ctx.stroke()
+
+        ctx.strokeStyle = '#38bdf8'
+        ctx.lineWidth = baseW
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(bx, by)
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+
+    // Pass 5b: Paths (roads, trade_route, trail)
+    if (vis.roads && vis.roadsOpacity > 0.001 && scene.paths.length > 0) {
+      ctx.save()
+      ctx.globalAlpha = vis.roadsOpacity
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      for (const path of scene.paths) {
+        const wps = this.getPathWaypoints(path)
+        if (wps.length < 2) continue
+        ctx.beginPath()
+        for (let i = 0; i < wps.length; i++) {
+          const w = hexOffsetToWorld(wps[i].q, wps[i].r, wps[i].offset_x, wps[i].offset_y, layout)
+          const sx = toScreenX(w.x)
+          const sy = toScreenY(w.y)
+          if (i === 0) ctx.moveTo(sx, sy)
+          else ctx.lineTo(sx, sy)
+        }
+        const lw = Math.max(1.25, scale * (path.kind === 'trade_route' ? 0.13 : path.kind === 'road' ? 0.1 : 0.07))
+        if (path.kind === 'trail') {
+          ctx.setLineDash([Math.max(3, scale * 0.2), Math.max(3, scale * 0.18)])
+          ctx.strokeStyle = '#d6d3d1'
+          ctx.lineWidth = lw
+          ctx.stroke()
+          ctx.setLineDash([])
+        } else if (path.kind === 'trade_route') {
+          ctx.setLineDash([Math.max(6, scale * 0.35), Math.max(4, scale * 0.2)])
+          ctx.strokeStyle = '#18181b'
+          ctx.lineWidth = lw + 1.5
+          ctx.stroke()
+          ctx.strokeStyle = '#fbbf24'
+          ctx.lineWidth = lw
+          ctx.stroke()
+          ctx.setLineDash([])
+        } else {
+          ctx.setLineDash([])
+          ctx.strokeStyle = '#292524'
+          ctx.lineWidth = lw + 1.5
+          ctx.stroke()
+          ctx.strokeStyle = '#d97706'
+          ctx.lineWidth = lw
+          ctx.stroke()
+        }
+      }
+      ctx.restore()
+    }
+
+    // Pass 6a: Borders, Walls, Cliffs (canonical edges with kind !== 'river')
+    if (vis.borders && vis.bordersOpacity > 0.001 && scene.edges.length > 0) {
+      ctx.save()
+      ctx.globalAlpha = vis.bordersOpacity
+      ctx.lineCap = 'round'
+      for (const edge of scene.edges) {
+        if (edge.kind === 'river') continue
+        const [a, b] = edgeWorldEndpoints(edge.q, edge.r, edge.dir, layout)
+        const ax = toScreenX(a.x)
+        const ay = toScreenY(a.y)
+        const bx = toScreenX(b.x)
+        const by = toScreenY(b.y)
+        if (Math.max(ax, bx) < -30 || Math.min(ax, bx) > this.width + 30) continue
+        if (Math.max(ay, by) < -30 || Math.min(ay, by) > this.height + 30) continue
+
+        const lw = Math.max(1.5, scale * 0.12 * Math.max(0.5, edge.width))
+        if (edge.kind === 'wall') {
+          ctx.setLineDash([])
+          ctx.strokeStyle = '#18181b'
+          ctx.lineWidth = lw + 2
+          ctx.beginPath()
+          ctx.moveTo(ax, ay)
+          ctx.lineTo(bx, by)
+          ctx.stroke()
+          ctx.strokeStyle = '#e4e4e7'
+          ctx.lineWidth = lw
+          ctx.beginPath()
+          ctx.moveTo(ax, ay)
+          ctx.lineTo(bx, by)
+          ctx.stroke()
+        } else if (edge.kind === 'cliff') {
+          ctx.setLineDash([Math.max(2, scale * 0.12), Math.max(2, scale * 0.1)])
+          ctx.strokeStyle = '#78350f'
+          ctx.lineWidth = lw + 1
+          ctx.beginPath()
+          ctx.moveTo(ax, ay)
+          ctx.lineTo(bx, by)
+          ctx.stroke()
+          ctx.setLineDash([])
+        } else {
+          // Political border
+          ctx.setLineDash([Math.max(5, scale * 0.28), Math.max(3, scale * 0.16)])
+          ctx.strokeStyle = '#f43f5e'
+          ctx.lineWidth = lw
+          ctx.beginPath()
+          ctx.moveTo(ax, ay)
+          ctx.lineTo(bx, by)
+          ctx.stroke()
+          ctx.setLineDash([])
+        }
+      }
+      ctx.restore()
+    }
+
+    // Pass 6b: Canonical Vertices (junctions, outlets, markers)
+    if (vis.vertices && vis.verticesOpacity > 0.001 && scene.vertices.length > 0 && scale >= 3) {
+      ctx.save()
+      ctx.globalAlpha = vis.verticesOpacity
+      const r = Math.max(2.5, Math.min(7, scale * 0.18))
+      for (const v of scene.vertices) {
+        const pos = vertexWorldPosition(v.q, v.r, v.corner, layout)
+        const sx = toScreenX(pos.x)
+        const sy = toScreenY(pos.y)
+        if (sx < -20 || sx > this.width + 20 || sy < -20 || sy > this.height + 20) continue
+
+        ctx.beginPath()
+        ctx.arc(sx, sy, r, 0, Math.PI * 2)
+        ctx.fillStyle = v.kind === 'junction' ? '#38bdf8' : v.kind === 'outlet' ? '#2dd4bf' : '#f59e0b'
+        ctx.fill()
+        ctx.strokeStyle = '#09090b'
+        ctx.lineWidth = 1.5
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+
+    // Pass 7: SVG Symbols (Points / Settlements)
+    const symbolMap = new Map<number, MapSymbol>()
+    for (const sym of scene.symbols) {
+      symbolMap.set(sym.id, sym)
+    }
+
+    if (vis.settlements && vis.settlementsOpacity > 0.001 && scene.points.length > 0) {
+      ctx.save()
+      ctx.globalAlpha = vis.settlementsOpacity
+      for (const pt of scene.points) {
+        const w = hexOffsetToWorld(pt.q, pt.r, pt.offset_x, pt.offset_y, layout)
+        const sx = toScreenX(w.x)
+        const sy = toScreenY(w.y)
+        if (sx < -40 || sx > this.width + 40 || sy < -40 || sy > this.height + 40) continue
+
+        const sym = pt.symbol_id !== null ? symbolMap.get(pt.symbol_id) : undefined
+        const cached = pt.symbol_id !== null ? this.symbolImgCache.get(pt.symbol_id) : undefined
+        const iconSize = Math.max(10, Math.min(48, scale * 0.95 * (sym?.default_scale ?? 1)))
+
+        if (cached && cached.ready && sym) {
+          ctx.drawImage(
+            cached.img,
+            sx - iconSize * sym.anchor_x,
+            sy - iconSize * sym.anchor_y,
+            iconSize,
+            iconSize
+          )
+        } else {
+          ctx.beginPath()
+          ctx.arc(sx, sy, Math.max(3, iconSize * 0.25), 0, Math.PI * 2)
+          ctx.fillStyle = '#fef3c7'
+          ctx.fill()
+          ctx.strokeStyle = '#18181b'
+          ctx.lineWidth = 1.75
+          ctx.stroke()
+        }
+
+        if (this.selectedPointId === pt.id) {
+          ctx.beginPath()
+          ctx.arc(sx, sy, iconSize * 0.62, 0, Math.PI * 2)
+          ctx.strokeStyle = '#38bdf8'
+          ctx.lineWidth = 2
+          ctx.stroke()
+        }
+      }
+      ctx.restore()
+    }
+
+    // Pass 8: Labels (Points, and named rivers/roads at detail zoom)
+    if (vis.labels && vis.labelsOpacity > 0.001 && scale >= 4) {
+      ctx.save()
+      ctx.globalAlpha = vis.labelsOpacity
+      const fontSize = Math.max(9, Math.min(14, Math.round(scale * 0.42)))
+      ctx.font = `600 ${fontSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      ctx.lineJoin = 'round'
+
+      if (vis.settlements) {
+        for (const pt of scene.points) {
+          if (!pt.name) continue
+          const w = hexOffsetToWorld(pt.q, pt.r, pt.offset_x, pt.offset_y, layout)
+          const sx = toScreenX(w.x)
+          const sy = toScreenY(w.y)
+          if (sx < -80 || sx > this.width + 80 || sy < -40 || sy > this.height + 40) continue
+          const yOff = Math.max(7, Math.min(26, scale * 0.52))
+          ctx.strokeStyle = 'rgba(9, 9, 11, 0.92)'
+          ctx.lineWidth = 3.2
+          ctx.strokeText(pt.name, sx, sy + yOff)
+          ctx.fillStyle = '#fafafa'
+          ctx.fillText(pt.name, sx, sy + yOff)
+        }
+      }
+
+      if (scale >= 12) {
+        ctx.font = `italic 500 ${Math.max(9, fontSize - 1)}px ui-sans-serif, system-ui, sans-serif`
+        ctx.textBaseline = 'middle'
+        if (vis.roads) {
+          for (const path of scene.paths) {
+            if (!path.name) continue
+            const wps = this.getPathWaypoints(path)
+            if (wps.length < 2) continue
+            const mid = wps[Math.floor(wps.length / 2)]
+            const w = hexOffsetToWorld(mid.q, mid.r, mid.offset_x, mid.offset_y, layout)
+            const sx = toScreenX(w.x)
+            const sy = toScreenY(w.y) - 10
+            if (sx < -80 || sx > this.width + 80 || sy < -40 || sy > this.height + 40) continue
+            ctx.strokeStyle = 'rgba(9, 9, 11, 0.9)'
+            ctx.lineWidth = 3
+            ctx.strokeText(path.name, sx, sy)
+            ctx.fillStyle = '#fcd34d'
+            ctx.fillText(path.name, sx, sy)
+          }
+        }
+      }
+      ctx.restore()
+    }
+  }
+
+  private drawEdgeHighlight(edge: EdgePick): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const ax = (edge.a.x - this.camera.x) * scale + halfW
+    const ay = (edge.a.y - this.camera.y) * scale + halfH
+    const bx = (edge.b.x - this.camera.x) * scale + halfW
+    const by = (edge.b.y - this.camera.y) * scale + halfH
+
+    ctx.save()
+    ctx.strokeStyle = '#facc15'
+    ctx.lineWidth = Math.max(3, scale * 0.2)
+    ctx.lineCap = 'round'
+    ctx.beginPath()
+    ctx.moveTo(ax, ay)
+    ctx.lineTo(bx, by)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  private drawVertexHighlight(vertex: VertexPick): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const sx = (vertex.pos.x - this.camera.x) * scale + halfW
+    const sy = (vertex.pos.y - this.camera.y) * scale + halfH
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(sx, sy, Math.max(5, Math.min(10, scale * 0.25)), 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(250, 204, 21, 0.35)'
+    ctx.fill()
+    ctx.strokeStyle = '#facc15'
+    ctx.lineWidth = 2
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  private drawDraftPath(waypoints: readonly PathWaypoint[]): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const layout = this.meta.offset_layout
+
+    ctx.save()
+    ctx.strokeStyle = '#fbbf24'
+    ctx.lineWidth = Math.max(2, scale * 0.12)
+    ctx.setLineDash([6, 4])
+    ctx.beginPath()
+    for (let i = 0; i < waypoints.length; i++) {
+      const w = hexOffsetToWorld(waypoints[i].q, waypoints[i].r, waypoints[i].offset_x, waypoints[i].offset_y, layout)
+      const sx = (w.x - this.camera.x) * scale + halfW
+      const sy = (w.y - this.camera.y) * scale + halfH
+      if (i === 0) ctx.moveTo(sx, sy)
+      else ctx.lineTo(sx, sy)
+    }
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    for (const wp of waypoints) {
+      const w = hexOffsetToWorld(wp.q, wp.r, wp.offset_x, wp.offset_y, layout)
+      const sx = (w.x - this.camera.x) * scale + halfW
+      const sy = (w.y - this.camera.y) * scale + halfH
+      ctx.beginPath()
+      ctx.arc(sx, sy, 4, 0, Math.PI * 2)
+      ctx.fillStyle = '#fef3c7'
+      ctx.fill()
+      ctx.strokeStyle = '#18181b'
+      ctx.lineWidth = 1.5
+      ctx.stroke()
+    }
     ctx.restore()
   }
 }

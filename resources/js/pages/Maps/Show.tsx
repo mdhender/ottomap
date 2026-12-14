@@ -9,17 +9,20 @@ import {
   EyeDropperIcon,
   EyeIcon,
   EyeSlashIcon,
+  FlagIcon,
   FunnelIcon,
   LockClosedIcon,
   LockOpenIcon,
   MagnifyingGlassMinusIcon,
   MagnifyingGlassPlusIcon,
+  MapPinIcon,
   MinusIcon,
   PaintBrushIcon,
   PencilIcon,
   PencilSquareIcon,
   PlusIcon,
   ScaleIcon,
+  ShareIcon,
   SparklesIcon,
   Squares2X2Icon,
   StopIcon,
@@ -30,6 +33,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { CategoryDialog } from '../../components/CategoryDialog'
+import { FeaturePalette } from '../../components/FeaturePalette'
 import {
   MapCanvas,
   type EditorToolId,
@@ -39,6 +43,8 @@ import {
 import { NewLayerDialog } from '../../components/NewLayerDialog'
 import { NewMapDialog } from '../../components/NewMapDialog'
 import { SelectByAttributeDialog } from '../../components/SelectByAttributeDialog'
+import { SymbolDialog } from '../../components/SymbolDialog'
+import { ViewDialog } from '../../components/ViewDialog'
 import { Badge } from '../../components/ui/badge'
 import {
   Dropdown,
@@ -52,6 +58,12 @@ import {
 } from '../../components/ui/dropdown'
 import { Link } from '../../components/ui/link'
 import { ChunkStore, isDenseStorageType } from '../../editor/chunkStore'
+import {
+  edgeIncidentHexes,
+  vertexIncidentHexes,
+  type CanonicalEdge,
+  type CanonicalVertex,
+} from '../../editor/hexMath'
 import { HistoryStack, type HistoryCommand } from '../../editor/history'
 import {
   copyFromSelection,
@@ -64,14 +76,40 @@ import {
   computeSelectionStats,
   type AttributeQueryResult,
 } from '../../editor/selection'
-import type { BenchmarkReport, FrameStats, HexPick, RenderLayerSpec } from '../../renderer/CanvasRenderer'
-import type { LayerCategory, LayerPayload, MapMeta, MapView } from '../../types/map'
+import type {
+  BenchmarkReport,
+  FeatureScene,
+  FrameStats,
+  HexPick,
+  RenderLayerSpec,
+} from '../../renderer/CanvasRenderer'
+import type {
+  EdgeKind,
+  LayerCategory,
+  LayerPayload,
+  MapEdge,
+  MapMeta,
+  MapPath,
+  MapPoint,
+  MapSymbol,
+  MapVertex,
+  MapView,
+  PathKind,
+  PathWaypoint,
+  VertexKind,
+  ViewConfig,
+} from '../../types/map'
 
 interface ShowProps {
   slug: string
   meta: MapMeta
   layers: LayerPayload[]
   views: MapView[]
+  symbols: MapSymbol[]
+  edges: MapEdge[]
+  vertices: MapVertex[]
+  points: MapPoint[]
+  paths: MapPath[]
 }
 
 const CORE_LAYER_SLUGS = new Set([
@@ -94,6 +132,20 @@ const CORE_LAYER_SLUGS = new Set([
   'drainage_basin',
 ])
 
+const CORE_VIEW_SLUGS = new Set(['player', 'physical', 'ecological', 'political', 'hydrological', 'gamemaster'])
+
+const FEATURE_OVERLAYS: { slug: string; label: string; hasOpacity?: boolean }[] = [
+  { slug: 'rivers', label: 'Rivers (Edges)', hasOpacity: true },
+  { slug: 'borders', label: 'Borders & Walls', hasOpacity: true },
+  { slug: 'roads', label: 'Roads & Paths', hasOpacity: true },
+  { slug: 'vertices', label: 'Vertices (Junctions)', hasOpacity: true },
+  { slug: 'settlements', label: 'Settlements & Symbols', hasOpacity: true },
+  { slug: 'labels', label: 'Labels', hasOpacity: true },
+  { slug: 'hex_outlines', label: 'Hex Outlines', hasOpacity: false },
+]
+
+const FEATURE_TOOLS = new Set<EditorToolId>(['river', 'border', 'vertex', 'road', 'point'])
+
 const TOOLS: {
   id: EditorToolId
   label: string
@@ -109,6 +161,11 @@ const TOOLS: {
   { id: 'rect', label: 'Rect', key: 'R', icon: StopIcon },
   { id: 'erase', label: 'Eraser', key: 'E', icon: Squares2X2Icon },
   { id: 'sample', label: 'Sample', key: 'I', icon: EyeDropperIcon },
+  { id: 'river', label: 'River', key: 'W', icon: ShareIcon },
+  { id: 'border', label: 'Border', key: 'K', icon: FlagIcon },
+  { id: 'vertex', label: 'Vertex', key: 'J', icon: ViewfinderCircleIcon },
+  { id: 'road', label: 'Road', key: 'T', icon: MinusIcon },
+  { id: 'point', label: 'Point', key: 'O', icon: MapPinIcon },
   { id: 'measure', label: 'Measure', key: 'M', icon: ScaleIcon, disabled: true },
 ]
 
@@ -119,13 +176,21 @@ const SELECT_SUBMODES: { id: SelectSubMode; label: string; title: string }[] = [
   { id: 'contiguous', label: 'Wand', title: 'Click to select contiguous hexes with the same value' },
 ]
 
-function parseViewVisible(view: MapView | undefined): Set<string> {
-  if (!view) return new Set(['land_cover', 'terrain'])
+function parseViewConfig(view: MapView | undefined): { visible: Set<string>; opacity: Record<string, number> } {
+  if (!view) {
+    return {
+      visible: new Set(['terrain', 'land_cover', 'rivers', 'roads', 'settlements', 'labels', 'hex_outlines']),
+      opacity: {},
+    }
+  }
   try {
-    const parsed = JSON.parse(view.config_json) as { visible?: string[] }
-    return new Set(parsed.visible ?? [])
+    const parsed = JSON.parse(view.config_json) as { visible?: string[]; opacity?: Record<string, number> }
+    return {
+      visible: new Set(parsed.visible ?? []),
+      opacity: parsed.opacity && typeof parsed.opacity === 'object' ? { ...parsed.opacity } : {},
+    }
   } catch {
-    return new Set()
+    return { visible: new Set(), opacity: {} }
   }
 }
 
@@ -167,16 +232,51 @@ function numericRangeForLayer(layer: LayerPayload): { min: number; max: number; 
   return { min: -1000, max: 1000, step: 10 }
 }
 
-export default function Show({ slug, meta, layers: initialLayers, views }: ShowProps) {
-  const defaultView = views.find((v) => v.is_default) ?? views[0]
+export default function Show({
+  slug,
+  meta,
+  layers: initialLayers,
+  views: initialViews,
+  symbols: initialSymbols,
+  edges: initialEdges,
+  vertices: initialVertices,
+  points: initialPoints,
+  paths: initialPaths,
+}: ShowProps) {
+  const [views, setViews] = useState<MapView[]>(initialViews)
+  const defaultView = initialViews.find((v) => v.is_default) ?? initialViews[0]
+  const initialViewCfg = useMemo(() => parseViewConfig(defaultView), [])
   const [layers, setLayers] = useState<LayerPayload[]>(initialLayers)
   const [activeViewSlug, setActiveViewSlug] = useState(defaultView?.slug ?? 'player')
   const [visibleLayers, setVisibleLayers] = useState<Set<string>>(() => {
-    const set = parseViewVisible(defaultView)
-    set.add('terrain')
+    const set = new Set(initialViewCfg.visible)
+    if (set.size === 0) set.add('terrain')
     return set
   })
-  const [layerOpacity, setLayerOpacity] = useState<Record<string, number>>({})
+  const [layerOpacity, setLayerOpacity] = useState<Record<string, number>>(() => ({ ...initialViewCfg.opacity }))
+  const [symbols, setSymbols] = useState<MapSymbol[]>(initialSymbols)
+  const [edges, setEdges] = useState<MapEdge[]>(initialEdges)
+  const [vertices, setVertices] = useState<MapVertex[]>(initialVertices)
+  const [points, setPoints] = useState<MapPoint[]>(initialPoints)
+  const [paths, setPaths] = useState<MapPath[]>(initialPaths)
+
+  // Feature tool parameters
+  const [riverWidth, setRiverWidth] = useState(1.5)
+  const [riverName, setRiverName] = useState('')
+  const [borderKind, setBorderKind] = useState<Exclude<EdgeKind, 'river'>>('border')
+  const [borderName, setBorderName] = useState('')
+  const [vertexKind, setVertexKind] = useState<VertexKind>('junction')
+  const [vertexName, setVertexName] = useState('')
+  const [roadKind, setRoadKind] = useState<PathKind>('road')
+  const [roadName, setRoadName] = useState('')
+  const [draftPathWaypoints, setDraftPathWaypoints] = useState<PathWaypoint[]>([])
+  const [pointName, setPointName] = useState('')
+  const [pointSymbolId, setPointSymbolId] = useState<number | null>(initialSymbols[0]?.id ?? null)
+  const [selectedPointId, setSelectedPointId] = useState<number | null>(null)
+
+  const [viewDialogOpen, setViewDialogOpen] = useState(false)
+  const [symbolDialogOpen, setSymbolDialogOpen] = useState(false)
+
   const [activeLayerSlug, setActiveLayerSlug] = useState<string>(
     initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
   )
@@ -191,7 +291,7 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     }
     return init
   })
-  const [showOutlines, setShowOutlines] = useState(true)
+  const [showOutlines, setShowOutlines] = useState(() => initialViewCfg.visible.has('hex_outlines'))
   const [newMapOpen, setNewMapOpen] = useState(false)
   const [newLayerOpen, setNewLayerOpen] = useState(false)
   const [categoryDialogOpen, setCategoryDialogOpen] = useState(false)
@@ -372,10 +472,13 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
   }, [])
 
   const handleClearSelection = useCallback(() => {
-    if (selectionMask.clear()) {
+    const hadMask = selectionMask.clear()
+    if (hadMask) {
       canvasRef.current?.invalidateSelection()
       setSelectionRev((r) => r + 1)
     }
+    setSelectedHex(null)
+    setSelectedPointId(null)
   }, [selectionMask])
 
   const handleSelectAll = useCallback(() => {
@@ -592,8 +695,20 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
         return
       }
 
+      if (e.key === 'Enter' && activeTool === 'road' && draftPathWaypoints.length >= 2) {
+        e.preventDefault()
+        void handleRoadFinish()
+        return
+      }
+
       if (e.key === 'Escape') {
-        if (!selectionMask.isEmpty()) {
+        if (draftPathWaypoints.length > 0) {
+          e.preventDefault()
+          setDraftPathWaypoints([])
+          showNotice('Cancelled road draft')
+          return
+        }
+        if (!selectionMask.isEmpty() || selectedHex !== null || selectedPointId !== null) {
           e.preventDefault()
           handleClearSelection()
         }
@@ -633,6 +748,21 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
         case 'i':
           setActiveTool('sample')
           break
+        case 'w':
+          setActiveTool('river')
+          break
+        case 'k':
+          setActiveTool('border')
+          break
+        case 'j':
+          setActiveTool('vertex')
+          break
+        case 't':
+          setActiveTool('road')
+          break
+        case 'o':
+          setActiveTool('point')
+          break
         case '[':
           setBrushRadius((r) => Math.max(1, r - 1))
           break
@@ -655,6 +785,11 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
     handleFillSelection,
     selectionMask,
     activeLayer,
+    activeTool,
+    draftPathWaypoints,
+    selectedHex,
+    selectedPointId,
+    showNotice,
   ])
 
   const dataLayers = useMemo(() => layers.filter((l) => l.kind === 'data'), [layers])
@@ -671,9 +806,386 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
   }, [activeLayer])
 
   function applyView(view: MapView) {
+    const cfg = parseViewConfig(view)
     setActiveViewSlug(view.slug)
-    setVisibleLayers(parseViewVisible(view))
+    setVisibleLayers(cfg.visible)
+    setLayerOpacity(cfg.opacity)
+    setShowOutlines(cfg.visible.has('hex_outlines'))
+    showNotice(`Switched to "${view.name}" view`)
   }
+
+  const currentView = useMemo(
+    () => views.find((v) => v.slug === activeViewSlug) ?? null,
+    [views, activeViewSlug]
+  )
+
+  const currentViewConfig: ViewConfig = useMemo(() => {
+    const vis = Array.from(visibleLayers).filter((s) => s !== 'hex_outlines')
+    if (showOutlines) vis.push('hex_outlines')
+    return {
+      visible: vis,
+      opacity: layerOpacity,
+    }
+  }, [visibleLayers, showOutlines, layerOpacity])
+
+  async function handleSaveCurrentView() {
+    if (!currentView) return
+    try {
+      const configJson = JSON.stringify(currentViewConfig)
+      const res = await fetch(`/api/maps/${slug}/views/${currentView.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config_json: configJson }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const updated = (await res.json()) as MapView
+      setViews((prev) => prev.map((v) => (v.id === updated.id ? updated : v)))
+      showNotice(`Saved "${updated.name}" view`)
+    } catch {
+      showNotice('Failed to save view')
+    }
+  }
+
+  async function handleDeleteView(view: MapView) {
+    if (CORE_VIEW_SLUGS.has(view.slug)) return
+    try {
+      const res = await fetch(`/api/maps/${slug}/views/${view.id}`, { method: 'DELETE' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      setViews((prev) => {
+        const next = prev.filter((v) => v.id !== view.id)
+        if (activeViewSlug === view.slug && next[0]) {
+          applyView(next[0])
+        }
+        return next
+      })
+      showNotice(`Deleted view "${view.name}"`)
+    } catch {
+      showNotice('Failed to delete view')
+    }
+  }
+
+  function handleViewCreated(created: MapView) {
+    setViews((prev) => [...prev, created])
+    setActiveViewSlug(created.slug)
+    showNotice(`Created view "${created.name}"`)
+  }
+
+  function handleSymbolCreated(created: MapSymbol) {
+    setSymbols((prev) => [...prev, created])
+    setPointSymbolId(created.id)
+    showNotice(`Added SVG symbol "${created.name}"`)
+  }
+
+  const featureScene: FeatureScene = useMemo(
+    () => ({
+      edges,
+      vertices,
+      points,
+      paths,
+      symbols,
+      visibility: {
+        rivers: visibleLayers.has('rivers'),
+        borders: visibleLayers.has('borders'),
+        roads: visibleLayers.has('roads'),
+        vertices: visibleLayers.has('vertices'),
+        settlements: visibleLayers.has('settlements'),
+        labels: visibleLayers.has('labels'),
+        riversOpacity: (layerOpacity['rivers'] ?? 100) / 100,
+        bordersOpacity: (layerOpacity['borders'] ?? 100) / 100,
+        roadsOpacity: (layerOpacity['roads'] ?? 100) / 100,
+        verticesOpacity: (layerOpacity['vertices'] ?? 100) / 100,
+        settlementsOpacity: (layerOpacity['settlements'] ?? 100) / 100,
+        labelsOpacity: (layerOpacity['labels'] ?? 100) / 100,
+      },
+    }),
+    [edges, vertices, points, paths, symbols, visibleLayers, layerOpacity]
+  )
+
+  const handleEdgeAction = useCallback(
+    async (edge: CanonicalEdge, remove: boolean) => {
+      const kind: EdgeKind = activeTool === 'river' ? 'river' : borderKind
+      const existing = edges.find(
+        (e) => e.q === edge.q && e.r === edge.r && e.dir === edge.dir && (activeTool === 'river' ? e.kind === 'river' : e.kind !== 'river')
+      )
+      if (remove) {
+        if (!existing) return
+        try {
+          const res = await fetch(`/api/maps/${slug}/edges/${existing.id}`, { method: 'DELETE' })
+          if (!res.ok) return
+          setEdges((prev) => prev.filter((e) => e.id !== existing.id))
+        } catch {
+          showNotice('Failed to delete edge')
+        }
+        return
+      }
+      try {
+        const res = await fetch(`/api/maps/${slug}/edges`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            q: edge.q,
+            r: edge.r,
+            dir: edge.dir,
+            kind,
+            name: activeTool === 'river' ? riverName.trim() : borderName.trim(),
+            width: activeTool === 'river' ? riverWidth : 1.2,
+          }),
+        })
+        if (!res.ok) return
+        const saved = (await res.json()) as MapEdge
+        setEdges((prev) => {
+          const idx = prev.findIndex((e) => e.id === saved.id)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = saved
+            return copy
+          }
+          return [...prev, saved]
+        })
+        // Auto-show the relevant overlay if hidden.
+        const overlaySlug = kind === 'river' ? 'rivers' : 'borders'
+        setVisibleLayers((prev) => (prev.has(overlaySlug) ? prev : new Set(prev).add(overlaySlug)))
+      } catch {
+        showNotice('Failed to save edge')
+      }
+    },
+    [activeTool, borderKind, edges, slug, riverName, borderName, riverWidth, showNotice]
+  )
+
+  const handleVertexAction = useCallback(
+    async (vertex: CanonicalVertex, remove: boolean) => {
+      const existing = vertices.find(
+        (v) => v.q === vertex.q && v.r === vertex.r && v.corner === vertex.corner
+      )
+      if (remove) {
+        if (!existing) return
+        try {
+          const res = await fetch(`/api/maps/${slug}/vertices/${existing.id}`, { method: 'DELETE' })
+          if (!res.ok) return
+          setVertices((prev) => prev.filter((v) => v.id !== existing.id))
+        } catch {
+          showNotice('Failed to delete vertex')
+        }
+        return
+      }
+      try {
+        const res = await fetch(`/api/maps/${slug}/vertices`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            q: vertex.q,
+            r: vertex.r,
+            corner: vertex.corner,
+            canonical: true,
+            kind: vertexKind,
+            name: vertexName.trim(),
+          }),
+        })
+        if (!res.ok) return
+        const saved = (await res.json()) as MapVertex
+        setVertices((prev) => {
+          const idx = prev.findIndex((v) => v.id === saved.id)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = saved
+            return copy
+          }
+          return [...prev, saved]
+        })
+        setVisibleLayers((prev) => (prev.has('vertices') ? prev : new Set(prev).add('vertices')))
+      } catch {
+        showNotice('Failed to save vertex')
+      }
+    },
+    [vertices, slug, vertexKind, vertexName, showNotice]
+  )
+
+  const handleRoadWaypointAdd = useCallback((wp: PathWaypoint) => {
+    setDraftPathWaypoints((prev) => [...prev, wp])
+  }, [])
+
+  const handleRoadFinish = useCallback(async () => {
+    if (draftPathWaypoints.length < 2) {
+      setDraftPathWaypoints([])
+      return
+    }
+    try {
+      const res = await fetch(`/api/maps/${slug}/paths`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: roadKind,
+          name: roadName.trim(),
+          waypoints_json: JSON.stringify(draftPathWaypoints),
+        }),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const saved = (await res.json()) as MapPath
+      setPaths((prev) => [...prev, saved])
+      setDraftPathWaypoints([])
+      setVisibleLayers((prev) => (prev.has('roads') ? prev : new Set(prev).add('roads')))
+      showNotice(`Added ${roadKind.replace('_', ' ')}${saved.name ? ` "${saved.name}"` : ''}`)
+    } catch {
+      showNotice('Failed to save path')
+    }
+  }, [draftPathWaypoints, slug, roadKind, roadName, showNotice])
+
+  const handlePointClick = useCallback(
+    async (pick: HexPick, offsetX: number, offsetY: number, hitPoint: MapPoint | null) => {
+      if (hitPoint) {
+        setSelectedPointId(hitPoint.id)
+        setPointName(hitPoint.name)
+        setPointSymbolId(hitPoint.symbol_id)
+        return
+      }
+      const sym = symbols.find((s) => s.id === pointSymbolId)
+      const label = pointName.trim() || `${sym?.name ?? 'Settlement'} ${points.length + 1}`
+      try {
+        const res = await fetch(`/api/maps/${slug}/points`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            q: pick.q,
+            r: pick.r,
+            offset_x: offsetX,
+            offset_y: offsetY,
+            kind: sym?.category ?? 'settlement',
+            name: label,
+            symbol_id: pointSymbolId,
+          }),
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const saved = (await res.json()) as MapPoint
+        setPoints((prev) => [...prev, saved])
+        setSelectedPointId(saved.id)
+        setVisibleLayers((prev) => {
+          const next = new Set(prev)
+          next.add('settlements')
+          next.add('labels')
+          return next
+        })
+        showNotice(`Placed "${saved.name}" at (${pick.col}, ${pick.row})`)
+      } catch {
+        showNotice('Failed to place point')
+      }
+    },
+    [symbols, pointSymbolId, pointName, points.length, slug, showNotice]
+  )
+
+  const handleUpdateSelectedPoint = useCallback(
+    async (nextName: string, nextSymbolId: number | null) => {
+      const existing = points.find((p) => p.id === selectedPointId)
+      if (!existing || !nextName.trim()) return
+      try {
+        const res = await fetch(`/api/maps/${slug}/points/${existing.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            offset_x: existing.offset_x,
+            offset_y: existing.offset_y,
+            kind: existing.kind,
+            name: nextName.trim(),
+            symbol_id: nextSymbolId,
+          }),
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const saved = (await res.json()) as MapPoint
+        setPoints((prev) => prev.map((p) => (p.id === saved.id ? saved : p)))
+        showNotice(`Updated "${saved.name}"`)
+      } catch {
+        showNotice('Failed to update point')
+      }
+    },
+    [points, selectedPointId, slug, showNotice]
+  )
+
+  const handleDeletePoint = useCallback(
+    async (id: number) => {
+      try {
+        const res = await fetch(`/api/maps/${slug}/points/${id}`, { method: 'DELETE' })
+        if (!res.ok) return
+        setPoints((prev) => prev.filter((p) => p.id !== id))
+        if (selectedPointId === id) setSelectedPointId(null)
+        showNotice('Deleted point')
+      } catch {
+        showNotice('Failed to delete point')
+      }
+    },
+    [slug, selectedPointId, showNotice]
+  )
+
+  const handleDeleteEdgeById = useCallback(
+    async (id: number) => {
+      try {
+        const res = await fetch(`/api/maps/${slug}/edges/${id}`, { method: 'DELETE' })
+        if (!res.ok) return
+        setEdges((prev) => prev.filter((e) => e.id !== id))
+        showNotice('Deleted edge')
+      } catch {
+        showNotice('Failed to delete edge')
+      }
+    },
+    [slug, showNotice]
+  )
+
+  const handleDeleteVertexById = useCallback(
+    async (id: number) => {
+      try {
+        const res = await fetch(`/api/maps/${slug}/vertices/${id}`, { method: 'DELETE' })
+        if (!res.ok) return
+        setVertices((prev) => prev.filter((v) => v.id !== id))
+        showNotice('Deleted vertex')
+      } catch {
+        showNotice('Failed to delete vertex')
+      }
+    },
+    [slug, showNotice]
+  )
+
+  const handleDeletePathById = useCallback(
+    async (id: number) => {
+      try {
+        const res = await fetch(`/api/maps/${slug}/paths/${id}`, { method: 'DELETE' })
+        if (!res.ok) return
+        setPaths((prev) => prev.filter((p) => p.id !== id))
+        showNotice('Deleted path')
+      } catch {
+        showNotice('Failed to delete path')
+      }
+    },
+    [slug, showNotice]
+  )
+
+  const selectedPoint = useMemo(
+    () => points.find((p) => p.id === selectedPointId) ?? null,
+    [points, selectedPointId]
+  )
+
+  // Incident features on the currently inspected hex (showing shared canonical edges & vertices).
+  const inspectedFeatures = useMemo(() => {
+    if (!selectedHex) {
+      return { edges: [] as MapEdge[], vertices: [] as MapVertex[], points: [] as MapPoint[], paths: [] as MapPath[] }
+    }
+    const { q, r } = selectedHex
+    const incEdges = edges.filter((e) => {
+      const [h0, h1] = edgeIncidentHexes(e)
+      return (h0.q === q && h0.r === r) || (h1.q === q && h1.r === r)
+    })
+    const incVertices = vertices.filter((v) => {
+      const [h0, h1, h2] = vertexIncidentHexes(v)
+      return (h0.q === q && h0.r === r) || (h1.q === q && h1.r === r) || (h2.q === q && h2.r === r)
+    })
+    const incPoints = points.filter((p) => p.q === q && p.r === r)
+    const incPaths = paths.filter((p) => {
+      try {
+        const wps = JSON.parse(p.waypoints_json) as PathWaypoint[]
+        return wps.some((wp) => wp.q === q && wp.r === r)
+      } catch {
+        return false
+      }
+    })
+    return { edges: incEdges, vertices: incVertices, points: incPoints, paths: incPaths }
+  }, [selectedHex, edges, vertices, points, paths])
 
   function selectLayer(layerSlug: string) {
     setActiveLayerSlug(layerSlug)
@@ -969,6 +1481,11 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                   </DropdownItem>
                 ))}
               </DropdownSection>
+              <DropdownDivider />
+              <DropdownItem onClick={() => void handleSaveCurrentView()}>
+                Save Current View ({currentView?.name})
+              </DropdownItem>
+              <DropdownItem onClick={() => setViewDialogOpen(true)}>Save as New View…</DropdownItem>
             </DropdownMenu>
           </Dropdown>
 
@@ -1212,28 +1729,115 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
           <Panel defaultSize="19%" minSize="14%" maxSize="35%">
             <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-900/60">
               <div className="border-b border-zinc-800 p-2.5">
-                <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-                  Named View
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                    Named View
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {currentView && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveCurrentView()}
+                        className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                        title={`Save current visibility & opacity to "${currentView.name}"`}
+                      >
+                        Save
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewDialogOpen(true)}
+                      className="inline-flex items-center gap-0.5 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                      title="Save current visibility & opacity as a new Named View"
+                    >
+                      <PlusIcon className="size-3" />
+                      <span>New</span>
+                    </button>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1">
-                  {views.map((view) => (
-                    <button
-                      key={view.slug}
-                      type="button"
-                      onClick={() => applyView(view)}
-                      className={`rounded px-2 py-0.5 text-[11px] transition ${
-                        activeViewSlug === view.slug
-                          ? 'bg-zinc-100 font-medium text-zinc-950'
-                          : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
-                      }`}
-                    >
-                      {view.name}
-                    </button>
-                  ))}
+                  {views.map((view) => {
+                    const isCustom = !CORE_VIEW_SLUGS.has(view.slug)
+                    return (
+                      <div key={view.slug} className="group inline-flex items-center">
+                        <button
+                          type="button"
+                          onClick={() => applyView(view)}
+                          className={`rounded px-2 py-0.5 text-[11px] transition ${
+                            activeViewSlug === view.slug
+                              ? 'bg-zinc-100 font-medium text-zinc-950'
+                              : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                          }`}
+                        >
+                          {view.name}
+                        </button>
+                        {isCustom && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteView(view)}
+                            className="-ml-0.5 rounded p-0.5 text-zinc-500 hover:text-red-400"
+                            title={`Delete view "${view.name}"`}
+                          >
+                            <TrashIcon className="size-3" />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+                {/* Feature Overlays */}
+                <div className="mb-4">
+                  <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                    Features &amp; Presentation
+                  </div>
+                  <div className="space-y-1">
+                    {FEATURE_OVERLAYS.map((ov) => {
+                      const isHexOutlines = ov.slug === 'hex_outlines'
+                      const visible = isHexOutlines ? showOutlines : visibleLayers.has(ov.slug)
+                      const opacity = layerOpacity[ov.slug] ?? 100
+                      return (
+                        <div key={ov.slug} className="rounded px-2 py-1 hover:bg-zinc-800/70">
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isHexOutlines) setShowOutlines((v) => !v)
+                                else toggleLayerVisibility(ov.slug)
+                              }}
+                              className="text-zinc-400 hover:text-white"
+                              title={visible ? `Hide ${ov.label}` : `Show ${ov.label}`}
+                            >
+                              {visible ? (
+                                <EyeIcon className="size-3.5 text-sky-400" />
+                              ) : (
+                                <EyeSlashIcon className="size-3.5" />
+                              )}
+                            </button>
+                            <span className={`flex-1 truncate ${visible ? 'text-zinc-200' : 'text-zinc-500'}`}>
+                              {ov.label}
+                            </span>
+                            {ov.hasOpacity && visible && (
+                              <input
+                                type="range"
+                                min={10}
+                                max={100}
+                                value={opacity}
+                                onChange={(e) =>
+                                  setLayerOpacity((p) => ({ ...p, [ov.slug]: Number(e.target.value) }))
+                                }
+                                title={`${ov.label} opacity: ${opacity}%`}
+                                className="h-1 w-14 accent-sky-400"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
                 <LayerGroup
                   title="Data Layers"
                   layers={dataLayers}
@@ -1294,6 +1898,10 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                   rectOutlineOnly={rectOutlineOnly}
                   paintValue={activePaintValue}
                   showOutlines={showOutlines}
+                  featureScene={featureScene}
+                  draftPathWaypoints={draftPathWaypoints}
+                  selectedHex={selectedHex}
+                  selectedPointId={selectedPointId}
                   onHover={setHoveredHex}
                   onSelect={setSelectedHex}
                   onSelectionChange={handleSelectionChange}
@@ -1301,6 +1909,11 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                   onCommitCommand={handleCommitCommand}
                   onLockedAttempt={handleLockedAttempt}
                   onStats={setFrameStats}
+                  onEdgeAction={(edge, remove) => void handleEdgeAction(edge, remove)}
+                  onVertexAction={(vertex, remove) => void handleVertexAction(vertex, remove)}
+                  onRoadWaypointAdd={handleRoadWaypointAdd}
+                  onRoadFinish={() => void handleRoadFinish()}
+                  onPointClick={(pick, ox, oy, hit) => void handlePointClick(pick, ox, oy, hit)}
                 />
               )}
 
@@ -1426,10 +2039,10 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
               <div className="flex min-h-0 flex-1 flex-col border-b border-zinc-800 p-2.5">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="truncate text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-                    Palette · {activeLayer?.name}
+                    {FEATURE_TOOLS.has(activeTool) ? `Feature · ${activeTool}` : `Palette · ${activeLayer?.name}`}
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {canManageCategories && (
+                    {!FEATURE_TOOLS.has(activeTool) && canManageCategories && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1443,11 +2056,45 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                         <span>Add</span>
                       </button>
                     )}
-                    <span className="font-mono text-[10px] text-zinc-500">{activeLayer?.storage_type}</span>
+                    {!FEATURE_TOOLS.has(activeTool) && (
+                      <span className="font-mono text-[10px] text-zinc-500">{activeLayer?.storage_type}</span>
+                    )}
                   </div>
                 </div>
 
-                {activeLayer && activeLayer.categories.length > 0 ? (
+                {FEATURE_TOOLS.has(activeTool) ? (
+                  <FeaturePalette
+                    tool={activeTool}
+                    symbols={symbols}
+                    riverWidth={riverWidth}
+                    riverName={riverName}
+                    borderKind={borderKind}
+                    borderName={borderName}
+                    vertexKind={vertexKind}
+                    vertexName={vertexName}
+                    roadKind={roadKind}
+                    roadName={roadName}
+                    draftWaypoints={draftPathWaypoints}
+                    pointName={pointName}
+                    pointSymbolId={pointSymbolId}
+                    selectedPoint={selectedPoint}
+                    onRiverWidthChange={setRiverWidth}
+                    onRiverNameChange={setRiverName}
+                    onBorderKindChange={setBorderKind}
+                    onBorderNameChange={setBorderName}
+                    onVertexKindChange={setVertexKind}
+                    onVertexNameChange={setVertexName}
+                    onRoadKindChange={setRoadKind}
+                    onRoadNameChange={setRoadName}
+                    onRoadFinish={() => void handleRoadFinish()}
+                    onRoadCancel={() => setDraftPathWaypoints([])}
+                    onPointNameChange={setPointName}
+                    onPointSymbolChange={setPointSymbolId}
+                    onOpenSymbolDialog={() => setSymbolDialogOpen(true)}
+                    onUpdateSelectedPoint={(n, sid) => void handleUpdateSelectedPoint(n, sid)}
+                    onDeleteSelectedPoint={(id) => void handleDeletePoint(id)}
+                  />
+                ) : activeLayer && activeLayer.categories.length > 0 ? (
                   <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
                     {Array.from(groupedCategories.entries()).map(([domain, cats]) => (
                       <div key={domain}>
@@ -1530,6 +2177,78 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
                       </span>
                     </div>
                   )}
+                  {selectedHex &&
+                    (inspectedFeatures.edges.length > 0 ||
+                      inspectedFeatures.vertices.length > 0 ||
+                      inspectedFeatures.points.length > 0 ||
+                      inspectedFeatures.paths.length > 0) && (
+                      <div className="mb-2 space-y-1 rounded border border-zinc-800 bg-zinc-950/70 p-2">
+                        <div className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                          Features on Hex
+                        </div>
+                        {inspectedFeatures.points.map((pt) => (
+                          <div key={`pt-${pt.id}`} className="flex items-center justify-between gap-1 text-[11px]">
+                            <span className="truncate text-amber-300">● {pt.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePoint(pt.id)}
+                              className="text-zinc-500 hover:text-red-400"
+                              title="Delete point"
+                            >
+                              <TrashIcon className="size-3" />
+                            </button>
+                          </div>
+                        ))}
+                        {inspectedFeatures.edges.map((e) => (
+                          <div key={`edge-${e.id}`} className="flex items-center justify-between gap-1 text-[11px]">
+                            <span className="truncate text-sky-300">
+                              ━ {e.kind}
+                              {e.name ? ` · ${e.name}` : ` (${e.q},${e.r}:${e.dir})`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteEdgeById(e.id)}
+                              className="text-zinc-500 hover:text-red-400"
+                              title="Delete canonical edge"
+                            >
+                              <TrashIcon className="size-3" />
+                            </button>
+                          </div>
+                        ))}
+                        {inspectedFeatures.vertices.map((v) => (
+                          <div key={`vtx-${v.id}`} className="flex items-center justify-between gap-1 text-[11px]">
+                            <span className="truncate text-teal-300">
+                              ◆ {v.kind}
+                              {v.name ? ` · ${v.name}` : ` (${v.q},${v.r}#${v.corner})`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteVertexById(v.id)}
+                              className="text-zinc-500 hover:text-red-400"
+                              title="Delete canonical vertex"
+                            >
+                              <TrashIcon className="size-3" />
+                            </button>
+                          </div>
+                        ))}
+                        {inspectedFeatures.paths.map((p) => (
+                          <div key={`path-${p.id}`} className="flex items-center justify-between gap-1 text-[11px]">
+                            <span className="truncate text-amber-200">
+                              〰 {p.kind.replace('_', ' ')}
+                              {p.name ? ` · ${p.name}` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePathById(p.id)}
+                              className="text-zinc-500 hover:text-red-400"
+                              title="Delete path"
+                            >
+                              <TrashIcon className="size-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   {layers.map((l) => {
                     const val =
                       selectedHex && isDenseStorageType(l.storage_type)
@@ -1630,6 +2349,19 @@ export default function Show({ slug, meta, layers: initialLayers, views }: ShowP
         activeLayer={activeLayer}
         onSelectionApplied={handleAttributeSelectionApplied}
         onSelectAndFill={handleAttributeSelectAndFill}
+      />
+      <ViewDialog
+        slug={slug}
+        open={viewDialogOpen}
+        currentConfig={currentViewConfig}
+        onClose={() => setViewDialogOpen(false)}
+        onCreated={handleViewCreated}
+      />
+      <SymbolDialog
+        slug={slug}
+        open={symbolDialogOpen}
+        onClose={() => setSymbolDialogOpen(false)}
+        onCreated={handleSymbolCreated}
       />
     </div>
   )
