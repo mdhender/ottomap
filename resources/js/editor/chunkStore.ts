@@ -1,0 +1,248 @@
+import type { LayerPayload, StorageType } from '../types/map'
+import { CHUNK_AREA, CHUNK_SIZE, chunkKey } from './hexMath'
+
+export type DenseArray = Float32Array | Int16Array | Uint16Array | Uint32Array | Uint8Array
+
+function allocateArray(storageType: StorageType, defaultValue: number): DenseArray {
+  let arr: DenseArray
+  switch (storageType) {
+    case 'float32':
+      arr = new Float32Array(CHUNK_AREA)
+      break
+    case 'int16':
+      arr = new Int16Array(CHUNK_AREA)
+      break
+    case 'uint32':
+      arr = new Uint32Array(CHUNK_AREA)
+      break
+    case 'uint8':
+      arr = new Uint8Array(CHUNK_AREA)
+      break
+    case 'uint16':
+    default:
+      arr = new Uint16Array(CHUNK_AREA)
+      break
+  }
+  if (defaultValue !== 0) {
+    arr.fill(defaultValue)
+  }
+  return arr
+}
+
+function arrayFromBytes(storageType: StorageType, bytes: Uint8Array): DenseArray {
+  // Copy into an aligned ArrayBuffer so TypedArray constructors never throw on unaligned offsets.
+  const aligned = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(aligned).set(bytes)
+  switch (storageType) {
+    case 'float32':
+      return new Float32Array(aligned)
+    case 'int16':
+      return new Int16Array(aligned)
+    case 'uint32':
+      return new Uint32Array(aligned)
+    case 'uint8':
+      return new Uint8Array(aligned)
+    case 'uint16':
+    default:
+      return new Uint16Array(aligned)
+  }
+}
+
+export class ChunkStore {
+  readonly cols: number
+  readonly rows: number
+  readonly cxCount: number
+  readonly cyCount: number
+  private readonly layersById = new Map<number, LayerPayload>()
+  private readonly chunksByLayer = new Map<number, Map<number, DenseArray>>()
+  private readonly dirtyByLayer = new Map<number, Set<number>>()
+
+  constructor(cols: number, rows: number, layers: LayerPayload[]) {
+    this.cols = cols
+    this.rows = rows
+    this.cxCount = Math.ceil(cols / CHUNK_SIZE)
+    this.cyCount = Math.ceil(rows / CHUNK_SIZE)
+    for (const l of layers) {
+      this.layersById.set(l.id, l)
+      this.chunksByLayer.set(l.id, new Map())
+      this.dirtyByLayer.set(l.id, new Set())
+    }
+  }
+
+  getChunk(layerId: number, cx: number, cy: number): DenseArray | undefined {
+    return this.chunksByLayer.get(layerId)?.get(chunkKey(cx, cy))
+  }
+
+  getValue(layerId: number, col: number, row: number): number {
+    const layer = this.layersById.get(layerId)
+    if (!layer) return 0
+    const cx = col >> 6
+    const cy = row >> 6
+    const arr = this.chunksByLayer.get(layerId)?.get(chunkKey(cx, cy))
+    if (!arr) return layer.default_value
+    return arr[((row & 63) << 6) | (col & 63)]
+  }
+
+  setValue(layerId: number, col: number, row: number, value: number): { cx: number; cy: number } | null {
+    const layer = this.layersById.get(layerId)
+    if (!layer) return null
+    const cx = col >> 6
+    const cy = row >> 6
+    const key = chunkKey(cx, cy)
+    let map = this.chunksByLayer.get(layerId)
+    if (!map) {
+      map = new Map()
+      this.chunksByLayer.set(layerId, map)
+    }
+    let arr = map.get(key)
+    if (!arr) {
+      arr = allocateArray(layer.storage_type, layer.default_value)
+      map.set(key, arr)
+    }
+    arr[((row & 63) << 6) | (col & 63)] = value
+    this.dirtyByLayer.get(layerId)?.add(key)
+    return { cx, cy }
+  }
+
+  allocatedChunkCount(): number {
+    let total = 0
+    for (const m of this.chunksByLayer.values()) {
+      total += m.size
+    }
+    return total
+  }
+
+  estimatedMemoryBytes(): number {
+    let total = 0
+    for (const m of this.chunksByLayer.values()) {
+      for (const arr of m.values()) {
+        total += arr.byteLength
+      }
+    }
+    return total
+  }
+
+  async loadLayer(slug: string, layer: LayerPayload): Promise<number> {
+    const res = await fetch(`/api/maps/${slug}/layers/${layer.id}/chunks`)
+    if (!res.ok) return 0
+    const buf = await res.arrayBuffer()
+    if (buf.byteLength < 4) return 0
+
+    const view = new DataView(buf)
+    const bytes = new Uint8Array(buf)
+    let offset = 0
+    const count = view.getUint32(offset, true)
+    offset += 4
+
+    const map = this.chunksByLayer.get(layer.id) ?? new Map<number, DenseArray>()
+    this.chunksByLayer.set(layer.id, map)
+
+    for (let i = 0; i < count; i++) {
+      const cx = view.getUint16(offset, true)
+      offset += 2
+      const cy = view.getUint16(offset, true)
+      offset += 2
+      offset += 1 // encoding byte (always raw over wire)
+      const dataLen = view.getUint32(offset, true)
+      offset += 4
+      const slice = bytes.subarray(offset, offset + dataLen)
+      offset += dataLen
+      const lockLen = view.getUint32(offset, true)
+      offset += 4 + lockLen
+
+      map.set(chunkKey(cx, cy), arrayFromBytes(layer.storage_type, slice))
+    }
+    return count
+  }
+
+  /**
+   * Populates every chunk of terrain, land_cover, and elevation with a fast deterministic
+   * multi-octave continent/mountain field for visual inspection and 1M-hex benchmarking.
+   */
+  seedSyntheticWorld(terrainLayer?: LayerPayload, landCoverLayer?: LayerPayload, elevationLayer?: LayerPayload): number {
+    const t0 = performance.now()
+    const terrainMap = terrainLayer ? this.chunksByLayer.get(terrainLayer.id) : undefined
+    const coverMap = landCoverLayer ? this.chunksByLayer.get(landCoverLayer.id) : undefined
+    const elevMap = elevationLayer ? this.chunksByLayer.get(elevationLayer.id) : undefined
+
+    const invCols = 1 / Math.max(1, this.cols)
+    const invRows = 1 / Math.max(1, this.rows)
+
+    for (let cy = 0; cy < this.cyCount; cy++) {
+      const rowBase = cy * CHUNK_SIZE
+      const rowMax = Math.min(CHUNK_SIZE, this.rows - rowBase)
+      for (let cx = 0; cx < this.cxCount; cx++) {
+        const colBase = cx * CHUNK_SIZE
+        const colMax = Math.min(CHUNK_SIZE, this.cols - colBase)
+        const key = chunkKey(cx, cy)
+
+        const tArr = terrainMap ? new Uint16Array(CHUNK_AREA) : null
+        const cArr = coverMap ? new Uint16Array(CHUNK_AREA) : null
+        const eArr = elevMap ? new Float32Array(CHUNK_AREA) : null
+
+        for (let lr = 0; lr < rowMax; lr++) {
+          const row = rowBase + lr
+          const ny = row * invRows
+          const lat = Math.abs(ny - 0.5) * 2
+          const rowOff = lr << 6
+
+          for (let lc = 0; lc < colMax; lc++) {
+            const col = colBase + lc
+            const nx = col * invCols
+
+            // Fast trigonometric multi-octave elevation field (zero allocation, deterministic).
+            const h1 = Math.sin(nx * 9.3 + 0.4) * Math.cos(ny * 7.1 - 0.3)
+            const h2 = 0.5 * Math.sin((nx * 19.7 + ny * 13.1) + 1.2)
+            const h3 = 0.25 * Math.cos(nx * 41.3 - ny * 37.9)
+            const h4 = 0.125 * Math.sin(nx * 89.0 + ny * 73.0)
+            const ridge = 1 - Math.abs(Math.sin(nx * 14.0 - ny * 11.0))
+            const elev = (h1 + h2 + h3 + h4 + 0.35 * ridge - 0.15) * 1800
+
+            const idx = rowOff | lc
+            if (eArr) eArr[idx] = Math.round(elev)
+
+            let terrainCode = 0 // Plains
+            let coverCode = 0 // Grassland
+            if (elev < -200) {
+              terrainCode = 22 // Deep sea
+              coverCode = 20 // Open water
+            } else if (elev < -20) {
+              terrainCode = 21 // Continental shelf
+              coverCode = 20
+            } else if (elev < 0) {
+              terrainCode = 20 // Coastal shallows
+              coverCode = 20
+            } else if (elev > 1600) {
+              terrainCode = 4 // High mountains
+              coverCode = 9 // Snow & ice
+            } else if (elev > 1100) {
+              terrainCode = 3 // Mountains
+              coverCode = 7 // Exposed rock
+            } else if (elev > 700) {
+              terrainCode = 2 // Rugged hills
+              coverCode = 2 // Open woodland
+            } else if (elev > 350) {
+              terrainCode = 1 // Rolling hills
+              coverCode = lat > 0.72 ? 1 : 2 // Dense forest / woodland
+            } else {
+              terrainCode = 0 // Plains
+              if (lat > 0.82) coverCode = 9 // Snow
+              else if (h2 > 0.12) coverCode = 1 // Dense forest
+              else if (h2 < -0.22) coverCode = 4 // Cropland
+              else coverCode = 0 // Grassland
+            }
+
+            if (tArr) tArr[idx] = terrainCode
+            if (cArr) cArr[idx] = coverCode
+          }
+        }
+
+        if (terrainMap && tArr) terrainMap.set(key, tArr)
+        if (coverMap && cArr) coverMap.set(key, cArr)
+        if (elevMap && eArr) elevMap.set(key, eArr)
+      }
+    }
+
+    return performance.now() - t0
+  }
+}

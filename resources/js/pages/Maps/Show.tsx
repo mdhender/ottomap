@@ -1,20 +1,26 @@
 import { Head } from '@inertiajs/react'
 import {
   ArrowLeftIcon,
+  BoltIcon,
   CursorArrowRaysIcon,
+  EyeDropperIcon,
   EyeIcon,
   EyeSlashIcon,
-  EyeDropperIcon,
   LockClosedIcon,
   LockOpenIcon,
+  MagnifyingGlassMinusIcon,
+  MagnifyingGlassPlusIcon,
   PaintBrushIcon,
   PencilIcon,
   ScaleIcon,
+  SparklesIcon,
   Squares2X2Icon,
   SwatchIcon,
+  ViewfinderCircleIcon,
 } from '@heroicons/react/20/solid'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
+import { MapCanvas, type MapCanvasHandle } from '../../components/MapCanvas'
 import { NewMapDialog } from '../../components/NewMapDialog'
 import { Badge } from '../../components/ui/badge'
 import {
@@ -28,6 +34,8 @@ import {
   DropdownShortcut,
 } from '../../components/ui/dropdown'
 import { Link } from '../../components/ui/link'
+import { ChunkStore } from '../../editor/chunkStore'
+import type { BenchmarkReport, FrameStats, HexPick } from '../../renderer/CanvasRenderer'
 import type { LayerCategory, LayerPayload, MapMeta, MapView } from '../../types/map'
 
 interface ShowProps {
@@ -59,6 +67,16 @@ function parseViewVisible(view: MapView | undefined): Set<string> {
   }
 }
 
+function formatLayerValue(layer: LayerPayload, rawValue: number): string {
+  if (layer.categories.length > 0) {
+    const cat = layer.categories.find((c) => c.code === rawValue)
+    return cat ? cat.label : `#${rawValue}`
+  }
+  const scaled = layer.scale_factor !== 1 ? rawValue * layer.scale_factor : rawValue
+  const formatted = Number.isInteger(scaled) ? scaled.toLocaleString() : scaled.toFixed(1)
+  return layer.unit ? `${formatted} ${layer.unit}` : formatted
+}
+
 export default function Show({ slug, meta, layers, views }: ShowProps) {
   const defaultView = views.find((v) => v.is_default) ?? views[0]
   const [activeViewSlug, setActiveViewSlug] = useState(defaultView?.slug ?? 'player')
@@ -70,12 +88,54 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
   const [activeTool, setActiveTool] = useState<ToolId>('select')
   const [brushRadius, setBrushRadius] = useState(2)
   const [selectedCategoryCode, setSelectedCategoryCode] = useState<number>(meta.default_terrain)
+  const [showOutlines, setShowOutlines] = useState(true)
   const [newMapOpen, setNewMapOpen] = useState(false)
+
+  const [hoveredHex, setHoveredHex] = useState<HexPick | null>(null)
+  const [selectedHex, setSelectedHex] = useState<HexPick | null>(null)
+  const [frameStats, setFrameStats] = useState<FrameStats>({
+    renderMs: 0,
+    fps: 60,
+    visibleHexes: 0,
+    lod: 'vector',
+    zoomPercent: 100,
+  })
+  const [benchmarkRunning, setBenchmarkRunning] = useState(false)
+  const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkReport | null>(null)
+  const [benchmarkCopied, setBenchmarkCopied] = useState(false)
+  const [dataRevision, setDataRevision] = useState(0)
+
+  const canvasRef = useRef<MapCanvasHandle>(null)
+
+  const store = useMemo(() => new ChunkStore(meta.cols, meta.rows, layers), [meta.cols, meta.rows, layers])
 
   const activeLayer = useMemo(
     () => layers.find((l) => l.slug === activeLayerSlug) ?? layers[0],
     [layers, activeLayerSlug]
   )
+
+  const elevationLayer = useMemo(() => layers.find((l) => l.slug === 'elevation'), [layers])
+  const terrainLayer = useMemo(() => layers.find((l) => l.slug === 'terrain'), [layers])
+  const landCoverLayer = useMemo(() => layers.find((l) => l.slug === 'land_cover'), [layers])
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadInitialChunks() {
+      const toLoad = [terrainLayer, landCoverLayer, elevationLayer].filter((l): l is LayerPayload => Boolean(l))
+      let loadedCount = 0
+      for (const layer of toLoad) {
+        loadedCount += await store.loadLayer(slug, layer)
+      }
+      if (!cancelled && loadedCount > 0) {
+        canvasRef.current?.invalidateAllTiles()
+        setDataRevision((r) => r + 1)
+      }
+    }
+    void loadInitialChunks()
+    return () => {
+      cancelled = true
+    }
+  }, [slug, store, terrainLayer, landCoverLayer, elevationLayer])
 
   const dataLayers = useMemo(() => layers.filter((l) => l.kind === 'data'), [layers])
   const derivedLayers = useMemo(() => layers.filter((l) => l.kind === 'derived'), [layers])
@@ -107,8 +167,31 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
     })
   }
 
-  const chunkCountX = Math.ceil(meta.cols / meta.chunk_size)
-  const chunkCountY = Math.ceil(meta.rows / meta.chunk_size)
+  function handleSeedSynthetic() {
+    store.seedSyntheticWorld(terrainLayer, landCoverLayer, elevationLayer)
+    canvasRef.current?.invalidateAllTiles()
+    setDataRevision((r) => r + 1)
+  }
+
+  async function handleRunBenchmark() {
+    if (benchmarkRunning || !canvasRef.current) return
+    setBenchmarkRunning(true)
+    setBenchmarkReport(null)
+    try {
+      const seedMs = store.seedSyntheticWorld(terrainLayer, landCoverLayer, elevationLayer)
+      canvasRef.current.invalidateAllTiles()
+      setDataRevision((r) => r + 1)
+      const report = await canvasRef.current.runBenchmark(seedMs)
+      setBenchmarkReport(report)
+    } finally {
+      setBenchmarkRunning(false)
+    }
+  }
+
+  const hoveredElevation = useMemo(() => {
+    if (!hoveredHex || !elevationLayer) return meta.default_elevation
+    return store.getValue(elevationLayer.id, hoveredHex.col, hoveredHex.row)
+  }, [hoveredHex, elevationLayer, store, meta.default_elevation, dataRevision])
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 select-none">
@@ -164,6 +247,11 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
               View
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
+              <DropdownItem onClick={() => canvasRef.current?.fitToViewport()}>Fit Map to Viewport</DropdownItem>
+              <DropdownItem onClick={() => setShowOutlines((v) => !v)}>
+                {showOutlines ? 'Hide Hex Outlines' : 'Show Hex Outlines'}
+              </DropdownItem>
+              <DropdownDivider />
               <DropdownSection>
                 <DropdownHeader>Named Views</DropdownHeader>
                 {views.map((v) => (
@@ -181,7 +269,9 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
               Generate
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
-              <DropdownItem disabled>Elevation &amp; Relief</DropdownItem>
+              <DropdownItem onClick={handleSeedSynthetic}>Seed Synthetic Preview</DropdownItem>
+              <DropdownItem onClick={() => void handleRunBenchmark()}>Run 120-Frame Render Benchmark</DropdownItem>
+              <DropdownDivider />
               <DropdownItem disabled>Drainage &amp; Basins</DropdownItem>
               <DropdownItem disabled>Rainfall &amp; Biomes</DropdownItem>
             </DropdownMenu>
@@ -229,29 +319,80 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
               </button>
             )
           })}
+
+          {activeTool === 'brush' && (
+            <div className="ml-2 flex items-center gap-2 border-l border-zinc-800 pl-3 text-zinc-400">
+              <span>Radius</span>
+              <input
+                type="range"
+                min={1}
+                max={12}
+                value={brushRadius}
+                onChange={(e) => setBrushRadius(Number(e.target.value))}
+                className="h-1.5 w-20 accent-sky-400"
+              />
+              <span className="w-10 font-mono text-zinc-200">{brushRadius} hex</span>
+            </div>
+          )}
         </div>
 
-        {activeTool === 'brush' && (
-          <div className="flex items-center gap-2 text-zinc-400">
-            <span>Radius</span>
-            <input
-              type="range"
-              min={1}
-              max={12}
-              value={brushRadius}
-              onChange={(e) => setBrushRadius(Number(e.target.value))}
-              className="h-1.5 w-24 accent-sky-400"
-            />
-            <span className="w-10 font-mono text-zinc-200">{brushRadius} hex</span>
-          </div>
-        )}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => canvasRef.current?.zoomBy(1 / 1.35)}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Zoom Out"
+          >
+            <MagnifyingGlassMinusIcon className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => canvasRef.current?.fitToViewport()}
+            className="flex items-center gap-1 rounded px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+            title="Fit Map to Viewport"
+          >
+            <ViewfinderCircleIcon className="size-3.5" />
+            <span>Fit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => canvasRef.current?.zoomBy(1.35)}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Zoom In"
+          >
+            <MagnifyingGlassPlusIcon className="size-4" />
+          </button>
+
+          <div className="mx-1 h-4 w-px bg-zinc-800" />
+
+          <button
+            type="button"
+            onClick={handleSeedSynthetic}
+            className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+            title="Populate all chunks with synthetic terrain & elevation"
+          >
+            <SparklesIcon className="size-3.5 text-amber-400" />
+            <span>Seed Preview</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={benchmarkRunning}
+            onClick={() => void handleRunBenchmark()}
+            className="flex items-center gap-1 rounded bg-sky-500/20 px-2.5 py-1 text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30 disabled:opacity-50"
+            title="Run 120-frame pan & zoom benchmark"
+          >
+            <BoltIcon className="size-3.5" />
+            <span>{benchmarkRunning ? 'Benchmarking…' : 'Benchmark'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Main dockable workspace */}
       <div className="min-h-0 flex-1">
         <Group orientation="horizontal">
           {/* Left Panel: Views & Layers */}
-          <Panel defaultSize="20%" minSize="14%" maxSize="35%">
+          <Panel defaultSize="19%" minSize="14%" maxSize="35%">
             <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-900/60">
               <div className="border-b border-zinc-800 p-2.5">
                 <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
@@ -305,51 +446,89 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
 
           <Separator className="w-1 bg-zinc-800 transition hover:bg-sky-500/60" />
 
-          {/* Center Panel: Map Canvas Host */}
-          <Panel defaultSize="58%" minSize="30%">
-            <main className="relative flex h-full w-full items-center justify-center bg-zinc-950">
-              <div className="max-w-md rounded-xl border border-zinc-800 bg-zinc-900/80 p-6 text-center shadow-lg">
-                <div className="text-xs font-semibold tracking-wider text-sky-400 uppercase">
-                  Canvas Viewport Ready
-                </div>
-                <h2 className="mt-1 text-base font-semibold text-white">{meta.name}</h2>
-                <p className="mt-2 text-xs text-zinc-400">
-                  {meta.cols.toLocaleString()} × {meta.rows.toLocaleString()} hexes (
-                  {(meta.cols * meta.rows).toLocaleString()} total) · {chunkCountX} × {chunkCountY} chunks (64×64)
-                </p>
-                <div className="mt-4 grid grid-cols-2 gap-2 text-left text-[11px] text-zinc-400">
-                  <div className="rounded bg-zinc-950/70 p-2">
-                    <div className="text-zinc-500">Layout</div>
-                    <div className="font-mono text-zinc-200">
-                      {meta.orientation} / {meta.offset_layout}
-                    </div>
-                  </div>
-                  <div className="rounded bg-zinc-950/70 p-2">
-                    <div className="text-zinc-500">Scale</div>
-                    <div className="font-mono text-zinc-200">
-                      {((meta.apothem_meters * 2) / 1000).toFixed(1)} km / hex
-                    </div>
-                  </div>
-                  <div className="rounded bg-zinc-950/70 p-2">
-                    <div className="text-zinc-500">Active Layer</div>
-                    <div className="font-mono text-zinc-200">{activeLayer?.name}</div>
-                  </div>
-                  <div className="rounded bg-zinc-950/70 p-2">
-                    <div className="text-zinc-500">Active Tool</div>
-                    <div className="font-mono text-zinc-200 capitalize">{activeTool}</div>
-                  </div>
-                </div>
-                <p className="mt-4 text-[11px] text-zinc-500">
-                  Milestone 3 mounts the Canvas 2D renderer, viewport culling, and 1M-hex benchmark here.
-                </p>
+          {/* Center Panel: Live Canvas 2D Map Viewport */}
+          <Panel defaultSize="60%" minSize="30%">
+            <main className="relative h-full w-full bg-zinc-950">
+              <MapCanvas
+                ref={canvasRef}
+                meta={meta}
+                store={store}
+                activeLayer={activeLayer}
+                showOutlines={showOutlines}
+                onHover={setHoveredHex}
+                onSelect={setSelectedHex}
+                onStats={setFrameStats}
+              />
+
+              {/* Subtle performance HUD */}
+              <div className="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-2 rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] text-zinc-300 backdrop-blur-xs">
+                <span>{Math.round(frameStats.fps)} fps</span>
+                <span className="text-zinc-600">·</span>
+                <span>{frameStats.renderMs.toFixed(2)} ms</span>
+                <span className="text-zinc-600">·</span>
+                <span className="text-sky-400 uppercase">{frameStats.lod}</span>
+                <span className="text-zinc-600">·</span>
+                <span>{frameStats.visibleHexes.toLocaleString()} hexes</span>
               </div>
+
+              {/* Benchmark Results Overlay */}
+              {benchmarkReport && (
+                <div className="absolute top-2.5 right-2.5 w-72 select-text rounded-lg border border-sky-500/40 bg-zinc-900/95 p-3.5 text-xs shadow-xl backdrop-blur-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-sky-300">Canvas 2D Benchmark</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = [
+                            `Map size: ${benchmarkReport.totalHexes.toLocaleString()} hexes`,
+                            `Seed time: ${benchmarkReport.seedMs.toFixed(1)} ms`,
+                            `Avg render: ${benchmarkReport.avgRenderMs.toFixed(2)} ms`,
+                            `P95 render: ${benchmarkReport.p95RenderMs.toFixed(2)} ms`,
+                            `Avg FPS: ${benchmarkReport.avgFps.toFixed(1)} fps`,
+                            `Chunk RAM: ${benchmarkReport.memoryMB.toFixed(1)} MB`,
+                          ].join('\n')
+                          void navigator.clipboard.writeText(text).then(() => {
+                            setBenchmarkCopied(true)
+                            window.setTimeout(() => setBenchmarkCopied(false), 1500)
+                          })
+                        }}
+                        className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                      >
+                        {benchmarkCopied ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBenchmarkReport(null)}
+                        className="text-zinc-400 hover:text-white"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                  <dl className="mt-2.5 grid grid-cols-2 gap-y-1.5 font-mono text-[11px]">
+                    <dt className="text-zinc-400">Map size</dt>
+                    <dd className="text-right text-zinc-100">{benchmarkReport.totalHexes.toLocaleString()} hexes</dd>
+                    <dt className="text-zinc-400">Seed time</dt>
+                    <dd className="text-right text-zinc-100">{benchmarkReport.seedMs.toFixed(1)} ms</dd>
+                    <dt className="text-zinc-400">Avg render</dt>
+                    <dd className="text-right text-emerald-400">{benchmarkReport.avgRenderMs.toFixed(2)} ms</dd>
+                    <dt className="text-zinc-400">P95 render</dt>
+                    <dd className="text-right text-emerald-400">{benchmarkReport.p95RenderMs.toFixed(2)} ms</dd>
+                    <dt className="text-zinc-400">Avg FPS</dt>
+                    <dd className="text-right text-zinc-100">{benchmarkReport.avgFps.toFixed(1)} fps</dd>
+                    <dt className="text-zinc-400">Chunk RAM</dt>
+                    <dd className="text-right text-zinc-100">{benchmarkReport.memoryMB.toFixed(1)} MB</dd>
+                  </dl>
+                </div>
+              )}
             </main>
           </Panel>
 
           <Separator className="w-1 bg-zinc-800 transition hover:bg-sky-500/60" />
 
           {/* Right Panel: Palette & Hex Inspector */}
-          <Panel defaultSize="22%" minSize="15%" maxSize="35%">
+          <Panel defaultSize="21%" minSize="15%" maxSize="35%">
             <aside className="flex h-full flex-col border-l border-zinc-800 bg-zinc-900/60">
               {/* Editing Palette */}
               <div className="flex min-h-0 flex-1 flex-col border-b border-zinc-800 p-2.5">
@@ -412,22 +591,34 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
                   <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
                     Hex Inspector
                   </span>
-                  <span className="font-mono text-[10px] text-zinc-500">No hex selected</span>
+                  <span className="font-mono text-[10px] text-sky-400">
+                    {selectedHex ? `(${selectedHex.col}, ${selectedHex.row})` : 'Click a hex'}
+                  </span>
                 </div>
 
                 <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1 text-xs">
-                  {layers.map((l) => (
-                    <div
-                      key={l.slug}
-                      className="flex items-center justify-between rounded bg-zinc-950/50 px-2 py-1 text-[11px]"
-                    >
-                      <span className="truncate text-zinc-400">{l.name}</span>
-                      <span className="font-mono text-zinc-300">
-                        {l.categories.find((c) => c.code === l.default_value)?.label ??
-                          `${l.default_value}${l.unit ? ` ${l.unit}` : ''}`}
+                  {selectedHex && (
+                    <div className="mb-1.5 flex items-center justify-between rounded bg-sky-500/10 px-2 py-1 font-mono text-[11px] text-sky-300">
+                      <span>Axial (q, r)</span>
+                      <span>
+                        {selectedHex.q}, {selectedHex.r}
                       </span>
                     </div>
-                  ))}
+                  )}
+                  {layers.map((l) => {
+                    const val = selectedHex
+                      ? store.getValue(l.id, selectedHex.col, selectedHex.row)
+                      : l.default_value
+                    return (
+                      <div
+                        key={l.slug}
+                        className="flex items-center justify-between rounded bg-zinc-950/50 px-2 py-1 text-[11px]"
+                      >
+                        <span className="truncate text-zinc-400">{l.name}</span>
+                        <span className="font-mono text-zinc-200">{formatLayerValue(l, val)}</span>
+                      </div>
+                    )
+                  })}
                 </div>
               </div>
             </aside>
@@ -438,16 +629,20 @@ export default function Show({ slug, meta, layers, views }: ShowProps) {
       {/* Bottom Status Bar */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 font-mono text-[11px] text-zinc-400">
         <div className="flex items-center gap-4">
-          <span>Hex: —</span>
-          <span>Offset: —</span>
-          <span>Elev: {meta.default_elevation} m</span>
+          <span>
+            Axial: {hoveredHex ? `${hoveredHex.q}, ${hoveredHex.r}` : '—'}
+          </span>
+          <span>
+            Offset: {hoveredHex ? `${hoveredHex.col}, ${hoveredHex.row}` : '—'}
+          </span>
+          <span>Elev: {Math.round(hoveredElevation)} m</span>
           <span>
             Wrap: {meta.wrap_x ? 'X' : '—'} / {meta.wrap_y ? 'Y' : '—'}
           </span>
         </div>
         <div className="flex items-center gap-4">
           <span>Scale: {((meta.apothem_meters * 2) / 1000).toFixed(1)} km</span>
-          <span>Zoom: 100%</span>
+          <span>Zoom: {frameStats.zoomPercent}%</span>
           <span className="text-emerald-400">SQLite Ready</span>
         </div>
       </footer>

@@ -96,6 +96,45 @@ func (d *Document) ReadChunkDecoded(layerID int64, cx, cy int) (*Chunk, error) {
 	return c, nil
 }
 
+// ReadChunksDecoded returns all stored chunks for layerID, transparently decompressing zstd payloads.
+func (d *Document) ReadChunksDecoded(layerID int64) ([]Chunk, error) {
+	rows, err := d.db.Query(
+		`SELECT layer_id, cx, cy, encoding, data, lock_mask, version, updated_at
+		 FROM layer_chunks WHERE layer_id = ? ORDER BY cy, cx`,
+		layerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var dec *zstd.Decoder
+	var out []Chunk
+	for rows.Next() {
+		var c Chunk
+		if err := rows.Scan(&c.LayerID, &c.CX, &c.CY, &c.Encoding, &c.Data, &c.LockMask, &c.Version, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if c.Encoding == EncodingZstd {
+			if dec == nil {
+				dec, err = zstd.NewReader(nil)
+				if err != nil {
+					return nil, err
+				}
+				defer dec.Close()
+			}
+			raw, err := dec.DecodeAll(c.Data, nil)
+			if err != nil {
+				return nil, fmt.Errorf("zstd decode chunk (%d,%d): %w", c.CX, c.CY, err)
+			}
+			c.Data = raw
+			c.Encoding = EncodingRaw
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // WriteChunks upserts a batch of chunks inside a single SQLite transaction.
 // During active editing, chunks default to EncodingRaw for fast WAL commits.
 func (d *Document) WriteChunks(chunks []Chunk) error {
