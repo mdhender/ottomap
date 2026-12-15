@@ -92,7 +92,16 @@ export interface FeatureScene {
   visibility: FeatureVisibility
 }
 
-type NumericRampKind = 'none' | 'elevation' | 'temperature' | 'precipitation' | 'percent' | 'generic'
+type NumericRampKind =
+  | 'none'
+  | 'elevation'
+  | 'hillshade'
+  | 'slope'
+  | 'local_relief'
+  | 'temperature'
+  | 'precipitation'
+  | 'percent'
+  | 'generic'
 
 interface ColorPalette {
   cssByCode: Map<number, string>
@@ -144,6 +153,20 @@ function numericRgb(val: number, kind: NumericRampKind): [number, number, number
   if (kind === 'elevation') {
     return elevationRgb(val)
   }
+  if (kind === 'hillshade') {
+    const g = Math.max(0, Math.min(255, Math.round(val)))
+    return [g, g, g]
+  }
+  if (kind === 'slope') {
+    const t = Math.max(0, Math.min(1, val / 45))
+    if (t < 0.5) return lerpRgb(t * 2, 34, 197, 94, 250, 204, 21)
+    return lerpRgb((t - 0.5) * 2, 250, 204, 21, 220, 38, 38)
+  }
+  if (kind === 'local_relief') {
+    const t = Math.max(0, Math.min(1, val / 1500))
+    if (t < 0.5) return lerpRgb(t * 2, 30, 58, 138, 16, 185, 129)
+    return lerpRgb((t - 0.5) * 2, 16, 185, 129, 245, 158, 11)
+  }
   if (kind === 'temperature') {
     // Stored as 0.1 C (-300 = -30C, 350 = +35C)
     const t = Math.max(0, Math.min(1, (val + 200) / 550))
@@ -176,6 +199,9 @@ function buildPalette(layer: LayerPayload): ColorPalette {
   let numericRamp: NumericRampKind = 'none'
   if (layer.categories.length === 0) {
     if (layer.slug === 'elevation') numericRamp = 'elevation'
+    else if (layer.slug === 'hillshade') numericRamp = 'hillshade'
+    else if (layer.slug === 'slope') numericRamp = 'slope'
+    else if (layer.slug === 'local_relief') numericRamp = 'local_relief'
     else if (layer.slug === 'temperature') numericRamp = 'temperature'
     else if (layer.slug === 'precipitation') numericRamp = 'precipitation'
     else if (layer.unit === '%') numericRamp = 'percent'
@@ -232,6 +258,8 @@ export class CanvasRenderer {
   private selected: HexPick | null = null
   private brushPreviewRadius = 0
   private showOutlines = true
+  private showLockOverlay = false
+  private lockOverlayLayerId: number | null = null
   private dirty = true
   private rafId: number | null = null
   private lastFrameTs = 0
@@ -293,6 +321,13 @@ export class CanvasRenderer {
 
   setShowOutlines(show: boolean): void {
     this.showOutlines = show
+    this.requestRender()
+  }
+
+  setLockOverlay(show: boolean, layerId: number | null): void {
+    if (this.showLockOverlay === show && this.lockOverlayLayerId === layerId) return
+    this.showLockOverlay = show
+    this.lockOverlayLayerId = layerId
     this.requestRender()
   }
 
@@ -558,15 +593,25 @@ export class CanvasRenderer {
 
   private effectiveLayerStack(): RenderLayerSpec[] {
     if (this.renderLayers.length === 0) return []
-    // Skip any layers completely occluded by a 100% opaque layer above them.
+    // Filter out ungenerated derived layers (e.g. hillshade with 0 chunks) when other layers exist.
+    let candidates = this.renderLayers.filter((s) => s.opacity > 0.001)
+    if (candidates.length > 1) {
+      const filtered = candidates.filter(
+        (s) => s.layer.kind !== 'derived' || this.store.hasChunksForLayer(s.layer.id)
+      )
+      if (filtered.length > 0) {
+        candidates = filtered
+      }
+    }
+    // Skip any layers completely occluded by a 100% opaque non-multiply layer above them.
     let startIdx = 0
-    for (let i = this.renderLayers.length - 1; i >= 0; i--) {
-      if (this.renderLayers[i].opacity >= 0.999) {
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (candidates[i].opacity >= 0.999 && candidates[i].layer.slug !== 'hillshade') {
         startIdx = i
         break
       }
     }
-    return this.renderLayers.slice(startIdx).filter((s) => s.opacity > 0.001)
+    return candidates.slice(startIdx)
   }
 
   private renderFrame(ts: number): FrameStats {
@@ -608,7 +653,9 @@ export class CanvasRenderer {
     let lod: FrameStats['lod'] = 'vector'
     if (this.camera.scale < 4.5) {
       lod = 'bitmap'
-      for (const spec of stack) {
+      for (let i = 0; i < stack.length; i++) {
+        const spec = stack[i]
+        ctx.globalCompositeOperation = spec.layer.slug === 'hillshade' && i > 0 ? 'multiply' : 'source-over'
         ctx.globalAlpha = spec.opacity
         this.renderBitmapChunks(spec.layer, range.col0, range.col1, range.row0, range.row1)
       }
@@ -617,10 +664,12 @@ export class CanvasRenderer {
       for (let i = 0; i < stack.length; i++) {
         const spec = stack[i]
         const isTop = i === stack.length - 1
+        ctx.globalCompositeOperation = spec.layer.slug === 'hillshade' && i > 0 ? 'multiply' : 'source-over'
         ctx.globalAlpha = spec.opacity
         this.renderVectorHexes(spec.layer, range.col0, range.col1, range.row0, range.row1, isTop)
       }
     }
+    ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = 1
 
     // Passes 5-8: First-class vector features (rivers, paths/roads, borders, vertices, SVG symbols, labels)
@@ -628,7 +677,11 @@ export class CanvasRenderer {
       this.renderFeatures(this.featureScene)
     }
 
-    // Pass 10: Selection mask, tool previews, and hover/inspected hex highlighting
+    // Pass 10: Lock overlay, selection mask, tool previews, and hover/inspected hex highlighting
+    if (this.showLockOverlay && this.lockOverlayLayerId !== null) {
+      this.renderLockOverlay(this.lockOverlayLayerId, range.col0, range.col1, range.row0, range.row1)
+    }
+
     if (this.selectionMask && !this.selectionMask.isEmpty()) {
       if (this.camera.scale < 4.5) {
         this.renderSelectionBitmap(range.col0, range.col1, range.row0, range.row1)
@@ -1521,6 +1574,60 @@ export class CanvasRenderer {
       ctx.strokeStyle = '#18181b'
       ctx.lineWidth = 1.5
       ctx.stroke()
+    }
+    ctx.restore()
+  }
+
+  private renderLockOverlay(layerId: number, col0: number, col1: number, row0: number, row1: number): void {
+    const ctx = this.ctx
+    const scale = this.camera.scale
+    const halfW = this.width / 2
+    const halfH = this.height / 2
+    const corners = this.meta.orientation === 'flat' ? FLAT_CORNERS : POINTY_CORNERS
+    const layout = this.meta.offset_layout
+
+    const cx0 = col0 >> 6
+    const cx1 = col1 >> 6
+    const cy0 = row0 >> 6
+    const cy1 = row1 >> 6
+
+    ctx.save()
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.28)'
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)'
+    ctx.lineWidth = Math.max(1, Math.min(2, scale * 0.08))
+
+    for (let cy = cy0; cy <= cy1; cy++) {
+      const rStart = Math.max(row0, cy * CHUNK_SIZE)
+      const rEnd = Math.min(row1, (cy + 1) * CHUNK_SIZE - 1)
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const mask = this.store.getLockMask(layerId, cx, cy)
+        if (!mask) continue
+        const cStart = Math.max(col0, cx * CHUNK_SIZE)
+        const cEnd = Math.min(col1, (cx + 1) * CHUNK_SIZE - 1)
+        for (let row = rStart; row <= rEnd; row++) {
+          const lr = (row & 63) << 6
+          for (let col = cStart; col <= cEnd; col++) {
+            const localIdx = lr | (col & 63)
+            if ((mask[localIdx >> 3] & (1 << (localIdx & 7))) === 0) continue
+            const pt = offsetToWorld(col, row, layout)
+            const sx = (pt.x - this.camera.x) * scale + halfW
+            const sy = (pt.y - this.camera.y) * scale + halfH
+            if (scale < 4.5) {
+              const s = Math.max(2, scale * 1.5)
+              ctx.fillRect(sx - s * 0.5, sy - s * 0.5, s, s)
+            } else {
+              ctx.beginPath()
+              ctx.moveTo(sx + corners[0][0] * scale, sy + corners[0][1] * scale)
+              for (let k = 1; k < 6; k++) {
+                ctx.lineTo(sx + corners[k][0] * scale, sy + corners[k][1] * scale)
+              }
+              ctx.closePath()
+              ctx.fill()
+              ctx.stroke()
+            }
+          }
+        }
+      }
     }
     ctx.restore()
   }

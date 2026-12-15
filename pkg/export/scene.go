@@ -60,6 +60,9 @@ type numericRampKind int
 const (
 	rampNone numericRampKind = iota
 	rampElevation
+	rampHillshade
+	rampSlope
+	rampRelief
 	rampTemperature
 	rampPrecipitation
 	rampPercent
@@ -108,6 +111,21 @@ func numericRGB(val float64, kind numericRampKind) RGB {
 	switch kind {
 	case rampElevation:
 		return elevationRGB(val)
+	case rampHillshade:
+		g := uint8(math.Max(0, math.Min(255, math.Round(val))))
+		return RGB{g, g, g}
+	case rampSlope:
+		t := val / 45.0
+		if t < 0.5 {
+			return lerpRGB(t*2, RGB{34, 197, 94}, RGB{250, 204, 21})
+		}
+		return lerpRGB((t-0.5)*2, RGB{250, 204, 21}, RGB{220, 38, 38})
+	case rampRelief:
+		t := val / 1500.0
+		if t < 0.5 {
+			return lerpRGB(t*2, RGB{30, 58, 138}, RGB{16, 185, 129})
+		}
+		return lerpRGB((t-0.5)*2, RGB{16, 185, 129}, RGB{245, 158, 11})
 	case rampTemperature:
 		t := (val + 200) / 550
 		if t < 0.5 {
@@ -391,6 +409,12 @@ func BuildScene(doc *document.Document, opts Options) (*Scene, error) {
 			switch {
 			case l.Slug == "elevation":
 				ramp = rampElevation
+			case l.Slug == "hillshade":
+				ramp = rampHillshade
+			case l.Slug == "slope":
+				ramp = rampSlope
+			case l.Slug == "local_relief":
+				ramp = rampRelief
 			case l.Slug == "temperature":
 				ramp = rampTemperature
 			case l.Slug == "precipitation":
@@ -504,7 +528,16 @@ func (s *Scene) CompositeHexColor(col, row int) RGB {
 	for i := range s.Layers {
 		rl := &s.Layers[i]
 		c := rl.ColorAt(col, row)
-		bg = BlendRGB(bg, c, rl.Opacity)
+		if rl.Layer.Slug == "hillshade" && i > 0 {
+			mult := RGB{
+				R: uint8(math.Round(float64(bg.R) * float64(c.R) / 255.0)),
+				G: uint8(math.Round(float64(bg.G) * float64(c.G) / 255.0)),
+				B: uint8(math.Round(float64(bg.B) * float64(c.B) / 255.0)),
+			}
+			bg = BlendRGB(bg, mult, rl.Opacity)
+		} else {
+			bg = BlendRGB(bg, c, rl.Opacity)
+		}
 	}
 	return bg
 }

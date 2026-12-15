@@ -15,6 +15,12 @@ import {
   type WorldPoint,
 } from '../editor/hexMath'
 import { StrokeDiffBuilder, type HistoryCommand, type TouchedChunk } from '../editor/history'
+import {
+  applySculptBrushStamp,
+  sculptAlongPath,
+  type SculptFalloff,
+  type SculptMode,
+} from '../editor/elevationSculpt'
 import { floodFill, paintHexList } from '../editor/operations'
 import type { SelectionMask, SelectionMode } from '../editor/selection'
 import {
@@ -36,6 +42,7 @@ export type EditorToolId =
   | 'rect'
   | 'erase'
   | 'sample'
+  | 'elevate'
   | 'river'
   | 'border'
   | 'vertex'
@@ -51,6 +58,7 @@ export interface MapCanvasHandle {
   invalidateLayer: (layerId: number) => void
   invalidateChunks: (chunks: readonly TouchedChunk[]) => void
   invalidateSelection: () => void
+  requestRender: () => void
   refreshPalettes: () => void
   runBenchmark: (seedMs: number) => Promise<BenchmarkReport>
 }
@@ -60,9 +68,15 @@ interface MapCanvasProps {
   store: ChunkStore
   selectionMask: SelectionMask
   activeLayer: LayerPayload
+  elevationLayer: LayerPayload | null
   renderLayers: RenderLayerSpec[]
   activeTool: EditorToolId
   selectSubMode: SelectSubMode
+  sculptMode: SculptMode
+  sculptStrength: number
+  sculptFalloff: SculptFalloff
+  sculptAutoLock: boolean
+  showLockOverlay: boolean
   brushRadius: number
   rectOutlineOnly: boolean
   paintValue: number
@@ -97,9 +111,15 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     store,
     selectionMask,
     activeLayer,
+    elevationLayer,
     renderLayers,
     activeTool,
     selectSubMode,
+    sculptMode,
+    sculptStrength,
+    sculptFalloff,
+    sculptAutoLock,
+    showLockOverlay,
     brushRadius,
     rectOutlineOnly,
     paintValue,
@@ -132,9 +152,14 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   // Keep latest mutable props/callbacks in refs so canvas event listeners never tear down on React state updates.
   const stateRef = useRef({
     activeLayer,
+    elevationLayer,
     renderLayers,
     activeTool,
     selectSubMode,
+    sculptMode,
+    sculptStrength,
+    sculptFalloff,
+    sculptAutoLock,
     brushRadius,
     rectOutlineOnly,
     paintValue,
@@ -155,9 +180,14 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   })
   stateRef.current = {
     activeLayer,
+    elevationLayer,
     renderLayers,
     activeTool,
     selectSubMode,
+    sculptMode,
+    sculptStrength,
+    sculptFalloff,
+    sculptAutoLock,
     brushRadius,
     rectOutlineOnly,
     paintValue,
@@ -195,6 +225,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       r.requestRender()
     },
     invalidateSelection: () => rendererRef.current?.invalidateSelection(),
+    requestRender: () => rendererRef.current?.requestRender(),
     refreshPalettes: () => rendererRef.current?.setRenderLayers(stateRef.current.renderLayers, true),
     runBenchmark: async (seedMs: number) => {
       if (!rendererRef.current) {
@@ -270,7 +301,18 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       e.preventDefault()
     }
 
-    type DragMode = 'none' | 'pan' | 'paint' | 'line' | 'rect' | 'select-hex' | 'select-box' | 'select-lasso' | 'edge-draw'
+    type DragMode =
+      | 'none'
+      | 'pan'
+      | 'paint'
+      | 'sculpt-brush'
+      | 'sculpt-path'
+      | 'line'
+      | 'rect'
+      | 'select-hex'
+      | 'select-box'
+      | 'select-lasso'
+      | 'edge-draw'
     let mode: DragMode = 'none'
     let didDrag = false
     let startX = 0
@@ -283,6 +325,9 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     let edgeRemoveMode = false
     let strokeBuilder: StrokeDiffBuilder | null = null
     let strokeLabel = 'Paint'
+    let sculptFlattenTarget = 0
+    let sculptStrokeSeed = 1337
+    let sculptEndHex: HexPick | null = null
 
     let shapeStartHex: HexPick | null = null
     let shapePreviewHexes: OffsetCoord[] = []
@@ -359,6 +404,66 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         const off = axialToOffset(line[i].q, line[i].r, meta.offset_layout)
         if (off.col >= 0 && off.col < meta.cols && off.row >= 0 && off.row < meta.rows) {
           applyStamp(off.col, off.row, stampRadius, targetVal)
+        }
+      }
+      lastPaintHex = pick
+    }
+
+    const sculptToPick = (pick: HexPick) => {
+      const {
+        elevationLayer: elevLayer,
+        sculptMode: sMode,
+        sculptStrength: strength,
+        sculptFalloff: falloff,
+        sculptAutoLock: autoLock,
+        brushRadius: radius,
+      } = stateRef.current
+      if (!elevLayer || !strokeBuilder || sMode === 'ridge' || sMode === 'valley') return
+
+      const stampAt = (col: number, row: number) => {
+        const touched = applySculptBrushStamp(
+          store,
+          elevLayer,
+          col,
+          row,
+          {
+            mode: sMode,
+            radius,
+            strength,
+            falloff,
+            targetElevation: sculptFlattenTarget,
+            layout: meta.offset_layout,
+            wrapX: meta.wrap_x,
+            wrapY: meta.wrap_y,
+            mask: selectionMask,
+            autoLock,
+            respectLocks: !autoLock,
+            strokeSeed: sculptStrokeSeed,
+          },
+          strokeBuilder!
+        )
+        for (let i = 0; i < touched.length; i++) {
+          renderer.invalidateTile(touched[i].layerId, touched[i].cx, touched[i].cy)
+        }
+        if (touched.length > 0) {
+          renderer.requestRender()
+        }
+      }
+
+      if (!lastPaintHex) {
+        stampAt(pick.col, pick.row)
+        lastPaintHex = pick
+        return
+      }
+      if (lastPaintHex.col === pick.col && lastPaintHex.row === pick.row) return
+
+      const a = offsetToAxial(lastPaintHex.col, lastPaintHex.row, meta.offset_layout)
+      const b = offsetToAxial(pick.col, pick.row, meta.offset_layout)
+      const line = hexLine(a, b)
+      for (let i = 1; i < line.length; i++) {
+        const off = axialToOffset(line[i].q, line[i].r, meta.offset_layout)
+        if (off.col >= 0 && off.col < meta.cols && off.row >= 0 && off.row < meta.rows) {
+          stampAt(off.col, off.row)
         }
       }
       lastPaintHex = pick
@@ -532,6 +637,38 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         return
       }
 
+      // Elevation sculpting tools (always target the Elevation layer)
+      if (tool === 'elevate') {
+        const { elevationLayer: elevLayer, sculptMode: sMode } = stateRef.current
+        if (!elevLayer || elevLayer.is_locked) {
+          stateRef.current.onLockedAttempt()
+          return
+        }
+        const pick = renderer.pickHex(sx, sy)
+        if (!pick) return
+
+        if (sMode === 'ridge' || sMode === 'valley') {
+          mode = 'sculpt-path'
+          shapeStartHex = pick
+          sculptEndHex = pick
+          shapePreviewHexes = [{ col: pick.col, row: pick.row }]
+          renderer.setPreviewHexes(shapePreviewHexes)
+          canvas.setPointerCapture(e.pointerId)
+          return
+        }
+
+        mode = 'sculpt-brush'
+        lastPaintHex = null
+        sculptFlattenTarget = store.getValue(elevLayer.id, pick.col, pick.row)
+        sculptStrokeSeed = (Date.now() & 0xffff) ^ (pick.col * 31 + pick.row * 17)
+        strokeBuilder = new StrokeDiffBuilder(elevLayer.id, elevLayer.storage_type, meta.cols)
+        strokeLabel = `Sculpt (${sMode})`
+        canvas.setPointerCapture(e.pointerId)
+        renderer.setHovered(pick)
+        sculptToPick(pick)
+        return
+      }
+
       // Mutating tools require an unlocked dense layer.
       if (layer.is_locked || !isDenseStorageType(layer.storage_type)) {
         stateRef.current.onLockedAttempt()
@@ -665,6 +802,12 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
       if (mode === 'paint' && pick) {
         paintToPick(pick)
+      } else if (mode === 'sculpt-brush' && pick) {
+        sculptToPick(pick)
+      } else if (mode === 'sculpt-path' && shapeStartHex && pick) {
+        sculptEndHex = pick
+        shapePreviewHexes = computeLineHexes(shapeStartHex, pick)
+        renderer.setPreviewHexes(shapePreviewHexes)
       } else if (mode === 'line' && shapeStartHex && pick) {
         shapePreviewHexes = computeLineHexes(shapeStartHex, pick)
         renderer.setPreviewHexes(shapePreviewHexes)
@@ -707,12 +850,51 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       }
       setPanning(false)
 
-      if (prevMode === 'paint') {
+      if (prevMode === 'paint' || prevMode === 'sculpt-brush') {
         lastPaintHex = null
         const cmd = strokeBuilder?.build(strokeLabel) ?? null
         strokeBuilder = null
         if (cmd) {
           stateRef.current.onCommitCommand(cmd, cmd.diffs[0].indices.length)
+        }
+        return
+      }
+
+      if (prevMode === 'sculpt-path') {
+        const start = shapeStartHex
+        const end = sculptEndHex ?? shapeStartHex
+        shapeStartHex = null
+        sculptEndHex = null
+        shapePreviewHexes = []
+        renderer.setPreviewHexes(null)
+
+        const {
+          elevationLayer: elevLayer,
+          sculptMode: sMode,
+          sculptStrength: strength,
+          sculptAutoLock: autoLock,
+          brushRadius: radius,
+        } = stateRef.current
+        if (start && end && elevLayer && (sMode === 'ridge' || sMode === 'valley')) {
+          const res = sculptAlongPath(store, elevLayer, start, end, {
+            mode: sMode,
+            width: Math.max(2, radius + 2),
+            amplitude: Math.max(100, strength * 4),
+            roughness: 0.35,
+            wrapX: meta.wrap_x,
+            mask: selectionMask,
+            autoLock,
+            respectLocks: !autoLock,
+            seed: (Date.now() & 0xffff) ^ (start.col * 19 + end.row * 37),
+          })
+          if (res.command) {
+            for (let i = 0; i < res.touchedChunks.length; i++) {
+              const c = res.touchedChunks[i]
+              renderer.invalidateTile(c.layerId, c.cx, c.cy)
+            }
+            renderer.requestRender()
+            stateRef.current.onCommitCommand(res.command, res.changedCount)
+          }
         }
         return
       }
@@ -870,6 +1052,10 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   }, [showOutlines])
 
   useEffect(() => {
+    rendererRef.current?.setLockOverlay(showLockOverlay, activeLayer.id)
+  }, [showLockOverlay, activeLayer.id])
+
+  useEffect(() => {
     rendererRef.current?.setFeatureScene(featureScene)
   }, [featureScene])
 
@@ -891,9 +1077,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         ? brushRadius
         : activeTool === 'erase'
           ? Math.max(0, brushRadius - 1)
-          : 0
+          : activeTool === 'elevate' && sculptMode !== 'ridge' && sculptMode !== 'valley'
+            ? brushRadius
+            : 0
     rendererRef.current?.setBrushPreviewRadius(previewR)
-  }, [activeTool, brushRadius])
+  }, [activeTool, brushRadius, sculptMode])
 
   const cursorClass = panning
     ? 'cursor-grabbing'

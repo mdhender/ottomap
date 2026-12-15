@@ -10,8 +10,10 @@ import (
 	"app/handlers/chunks"
 	"app/handlers/compactions"
 	"app/handlers/edges"
+	"app/handlers/elevations"
 	"app/handlers/exportplans"
 	"app/handlers/exports"
+	"app/handlers/hillshades"
 	"app/handlers/layers"
 	"app/handlers/paths"
 	"app/handlers/points"
@@ -61,6 +63,8 @@ func API(route *routing.Router, cfg *config.Config) {
 	route.Delete("/maps/{map}/symbols/{symbol}", symbols.Destroy)
 
 	route.Post("/maps/{map}/compact", compactions.Store)
+	route.Post("/maps/{map}/elevations", elevations.Store)
+	route.Post("/maps/{map}/hillshades", hillshades.Store)
 	route.Post("/maps/{map}/exports/plan", exportplans.Store)
 	route.Post("/maps/{map}/exports", exports.Store)
 }

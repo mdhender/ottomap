@@ -3,6 +3,8 @@ import { CHUNK_AREA, CHUNK_SIZE, chunkKey, decodeChunkKey } from './hexMath'
 
 export type DenseArray = Float32Array | Int16Array | Uint16Array | Uint32Array | Uint8Array
 
+export const LOCK_MASK_BYTES = CHUNK_AREA >> 3 // 512 bytes for 4096 hexes
+
 export function isDenseStorageType(storageType: StorageType): boolean {
   return (
     storageType === 'float32' ||
@@ -69,6 +71,7 @@ export class ChunkStore {
   readonly cyCount: number
   private readonly layersById = new Map<number, LayerPayload>()
   private readonly chunksByLayer = new Map<number, Map<number, DenseArray>>()
+  private readonly lockMasksByLayer = new Map<number, Map<number, Uint8Array>>()
   private readonly dirtyByLayer = new Map<number, Set<number>>()
 
   constructor(cols: number, rows: number, layers: LayerPayload[]) {
@@ -79,6 +82,7 @@ export class ChunkStore {
     for (const l of layers) {
       this.layersById.set(l.id, l)
       this.chunksByLayer.set(l.id, new Map())
+      this.lockMasksByLayer.set(l.id, new Map())
       this.dirtyByLayer.set(l.id, new Set())
     }
   }
@@ -88,6 +92,9 @@ export class ChunkStore {
     if (!this.chunksByLayer.has(layer.id)) {
       this.chunksByLayer.set(layer.id, new Map())
     }
+    if (!this.lockMasksByLayer.has(layer.id)) {
+      this.lockMasksByLayer.set(layer.id, new Map())
+    }
     if (!this.dirtyByLayer.has(layer.id)) {
       this.dirtyByLayer.set(layer.id, new Set())
     }
@@ -96,7 +103,101 @@ export class ChunkStore {
   removeLayer(layerId: number): void {
     this.layersById.delete(layerId)
     this.chunksByLayer.delete(layerId)
+    this.lockMasksByLayer.delete(layerId)
     this.dirtyByLayer.delete(layerId)
+  }
+
+  hasChunksForLayer(layerId: number): boolean {
+    const map = this.chunksByLayer.get(layerId)
+    return Boolean(map && map.size > 0)
+  }
+
+  getLockMask(layerId: number, cx: number, cy: number): Uint8Array | undefined {
+    return this.lockMasksByLayer.get(layerId)?.get(chunkKey(cx, cy))
+  }
+
+  isHexLocked(layerId: number, col: number, row: number): boolean {
+    const cx = col >> 6
+    const cy = row >> 6
+    const mask = this.lockMasksByLayer.get(layerId)?.get(chunkKey(cx, cy))
+    if (!mask) return false
+    const idx = ((row & 63) << 6) | (col & 63)
+    return (mask[idx >> 3] & (1 << (idx & 7))) !== 0
+  }
+
+  setHexLocked(layerId: number, col: number, row: number, locked: boolean): { cx: number; cy: number } | null {
+    const layer = this.layersById.get(layerId)
+    if (!layer || !isDenseStorageType(layer.storage_type)) return null
+    const cx = col >> 6
+    const cy = row >> 6
+    const key = chunkKey(cx, cy)
+    let maskMap = this.lockMasksByLayer.get(layerId)
+    if (!maskMap) {
+      maskMap = new Map()
+      this.lockMasksByLayer.set(layerId, maskMap)
+    }
+    const idx = ((row & 63) << 6) | (col & 63)
+    const byteIdx = idx >> 3
+    const bit = 1 << (idx & 7)
+    let mask = maskMap.get(key)
+    if (!mask) {
+      if (!locked) return null
+      mask = new Uint8Array(LOCK_MASK_BYTES)
+      maskMap.set(key, mask)
+    }
+    const currentlyLocked = (mask[byteIdx] & bit) !== 0
+    if (currentlyLocked === locked) return null
+    if (locked) {
+      mask[byteIdx] |= bit
+    } else {
+      mask[byteIdx] &= ~bit
+    }
+    // Ensure underlying chunk data exists so dirty chunk serialization includes this chunk.
+    this.ensureChunk(layerId, cx, cy)
+    this.markChunkDirty(layerId, cx, cy)
+    return { cx, cy }
+  }
+
+  lockedHexCount(layerId: number): number {
+    const maskMap = this.lockMasksByLayer.get(layerId)
+    if (!maskMap) return 0
+    let count = 0
+    for (const mask of maskMap.values()) {
+      for (let i = 0; i < mask.length; i++) {
+        let b = mask[i]
+        while (b !== 0) {
+          b &= b - 1
+          count++
+        }
+      }
+    }
+    return count
+  }
+
+  unlockAllOnLayer(layerId: number): { changed: number; touched: { layerId: number; cx: number; cy: number }[] } {
+    const maskMap = this.lockMasksByLayer.get(layerId)
+    if (!maskMap || maskMap.size === 0) return { changed: 0, touched: [] }
+    let changed = 0
+    const touched: { layerId: number; cx: number; cy: number }[] = []
+    for (const [key, mask] of maskMap.entries()) {
+      let chunkBits = 0
+      for (let i = 0; i < mask.length; i++) {
+        let b = mask[i]
+        while (b !== 0) {
+          b &= b - 1
+          chunkBits++
+        }
+      }
+      if (chunkBits > 0) {
+        changed += chunkBits
+        const { cx, cy } = decodeChunkKey(key)
+        this.ensureChunk(layerId, cx, cy)
+        this.markChunkDirty(layerId, cx, cy)
+        touched.push({ layerId, cx, cy })
+      }
+    }
+    maskMap.clear()
+    return { changed, touched }
   }
 
   getLayer(layerId: number): LayerPayload | undefined {
@@ -192,16 +293,27 @@ export class ChunkStore {
     const map = this.chunksByLayer.get(layerId)
     if (!dirty || dirty.size === 0 || !map) return null
 
-    const records: { key: number; cx: number; cy: number; bytes: Uint8Array }[] = []
+    const records: { key: number; cx: number; cy: number; bytes: Uint8Array; lockMask: Uint8Array | null }[] = []
+    const lockMap = this.lockMasksByLayer.get(layerId)
     let totalBytes = 4 // uint32 count
     for (const key of dirty) {
       const arr = map.get(key)
       if (!arr) continue
       const { cx, cy } = decodeChunkKey(key)
       const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength)
-      records.push({ key, cx, cy, bytes })
-      // cx(2) + cy(2) + enc(1) + dataLen(4) + data + lockLen(4)
-      totalBytes += 13 + bytes.byteLength
+      const rawMask = lockMap?.get(key) ?? null
+      let lockMask: Uint8Array | null = null
+      if (rawMask && rawMask.byteLength === LOCK_MASK_BYTES) {
+        for (let i = 0; i < rawMask.length; i++) {
+          if (rawMask[i] !== 0) {
+            lockMask = rawMask
+            break
+          }
+        }
+      }
+      records.push({ key, cx, cy, bytes, lockMask })
+      // cx(2) + cy(2) + enc(1) + dataLen(4) + data + lockLen(4) + lockMask
+      totalBytes += 13 + bytes.byteLength + (lockMask ? lockMask.byteLength : 0)
     }
     if (records.length === 0) return null
 
@@ -223,8 +335,15 @@ export class ChunkStore {
       offset += 4
       out.set(rec.bytes, offset)
       offset += rec.bytes.byteLength
-      view.setUint32(offset, 0, true) // lockLen = 0
-      offset += 4
+      if (rec.lockMask) {
+        view.setUint32(offset, rec.lockMask.byteLength, true)
+        offset += 4
+        out.set(rec.lockMask, offset)
+        offset += rec.lockMask.byteLength
+      } else {
+        view.setUint32(offset, 0, true)
+        offset += 4
+      }
     }
 
     return { frame, keys: records.map((r) => r.key) }
@@ -290,6 +409,11 @@ export class ChunkStore {
 
     const map = this.chunksByLayer.get(layer.id) ?? new Map<number, DenseArray>()
     this.chunksByLayer.set(layer.id, map)
+    let lockMap = this.lockMasksByLayer.get(layer.id)
+    if (!lockMap) {
+      lockMap = new Map<number, Uint8Array>()
+      this.lockMasksByLayer.set(layer.id, lockMap)
+    }
 
     for (let i = 0; i < count; i++) {
       const cx = view.getUint16(offset, true)
@@ -302,9 +426,16 @@ export class ChunkStore {
       const slice = bytes.subarray(offset, offset + dataLen)
       offset += dataLen
       const lockLen = view.getUint32(offset, true)
-      offset += 4 + lockLen
+      offset += 4
+      const key = chunkKey(cx, cy)
+      if (lockLen === LOCK_MASK_BYTES) {
+        lockMap.set(key, new Uint8Array(bytes.slice(offset, offset + lockLen)))
+      } else {
+        lockMap.delete(key)
+      }
+      offset += lockLen
 
-      map.set(chunkKey(cx, cy), arrayFromBytes(layer.storage_type, slice))
+      map.set(key, arrayFromBytes(layer.storage_type, slice))
     }
     return count
   }

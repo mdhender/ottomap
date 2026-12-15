@@ -33,8 +33,16 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { CategoryDialog } from '../../components/CategoryDialog'
+import {
+  ElevationGenerateDialog,
+  type ElevationGenerateResult,
+} from '../../components/ElevationGenerateDialog'
 import { ExportDialog, type ExportFormat } from '../../components/ExportDialog'
 import { FeaturePalette } from '../../components/FeaturePalette'
+import {
+  HillshadeDialog,
+  type HillshadeDeriveResult,
+} from '../../components/HillshadeDialog'
 import {
   MapCanvas,
   type EditorToolId,
@@ -59,6 +67,7 @@ import {
 } from '../../components/ui/dropdown'
 import { Link } from '../../components/ui/link'
 import { ChunkStore, isDenseStorageType } from '../../editor/chunkStore'
+import type { SculptFalloff, SculptMode } from '../../editor/elevationSculpt'
 import {
   edgeIncidentHexes,
   vertexIncidentHexes,
@@ -162,6 +171,7 @@ const TOOLS: {
   { id: 'rect', label: 'Rect', key: 'R', icon: StopIcon },
   { id: 'erase', label: 'Eraser', key: 'E', icon: Squares2X2Icon },
   { id: 'sample', label: 'Sample', key: 'I', icon: EyeDropperIcon },
+  { id: 'elevate', label: 'Sculpt', key: 'U', icon: SparklesIcon },
   { id: 'river', label: 'River', key: 'W', icon: ShareIcon },
   { id: 'border', label: 'Border', key: 'K', icon: FlagIcon },
   { id: 'vertex', label: 'Vertex', key: 'J', icon: ViewfinderCircleIcon },
@@ -175,6 +185,16 @@ const SELECT_SUBMODES: { id: SelectSubMode; label: string; title: string }[] = [
   { id: 'box', label: 'Box', title: 'Drag a rectangular marquee to select hexes' },
   { id: 'lasso', label: 'Lasso', title: 'Draw a freehand polygon to select hexes' },
   { id: 'contiguous', label: 'Wand', title: 'Click to select contiguous hexes with the same value' },
+]
+
+const SCULPT_MODES: { id: SculptMode; label: string; title: string }[] = [
+  { id: 'raise', label: 'Raise', title: 'Raise elevation with smooth brush falloff' },
+  { id: 'lower', label: 'Lower', title: 'Lower elevation with smooth brush falloff' },
+  { id: 'smooth', label: 'Smooth', title: 'Smooth elevation against neighbors' },
+  { id: 'noise', label: 'Noise', title: 'Roughen elevation with fractal noise' },
+  { id: 'flatten', label: 'Flatten', title: 'Flatten toward elevation sampled at click' },
+  { id: 'ridge', label: 'Ridge', title: 'Drag a line to sculpt a mountain range' },
+  { id: 'valley', label: 'Valley', title: 'Drag a line to carve a river valley' },
 ]
 
 function parseViewConfig(view: MapView | undefined): { visible: Set<string>; opacity: Record<string, number> } {
@@ -279,12 +299,19 @@ export default function Show({
   const [symbolDialogOpen, setSymbolDialogOpen] = useState(false)
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('pdf')
+  const [elevGenOpen, setElevGenOpen] = useState(false)
+  const [hillshadeOpen, setHillshadeOpen] = useState(false)
 
   const [activeLayerSlug, setActiveLayerSlug] = useState<string>(
     initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
   )
   const [activeTool, setActiveTool] = useState<EditorToolId>('brush')
   const [selectSubMode, setSelectSubMode] = useState<SelectSubMode>('hex')
+  const [sculptMode, setSculptMode] = useState<SculptMode>('raise')
+  const [sculptStrength, setSculptStrength] = useState(120)
+  const [sculptFalloff, setSculptFalloff] = useState<SculptFalloff>('smooth')
+  const [sculptAutoLock, setSculptAutoLock] = useState(false)
+  const [showLockOverlay, setShowLockOverlay] = useState(false)
   const [brushRadius, setBrushRadius] = useState(2)
   const [rectOutlineOnly, setRectOutlineOnly] = useState(false)
   const [paintValues, setPaintValues] = useState<Record<number, number>>(() => {
@@ -343,6 +370,105 @@ export default function Show({
     () => layers.find((l) => l.slug === activeLayerSlug) ?? layers[0],
     [layers, activeLayerSlug]
   )
+
+  const reloadLayersBySlugs = useCallback(
+    async (slugs: string[]) => {
+      const unique = Array.from(new Set(slugs))
+      const targets = layers.filter((l) => unique.includes(l.slug) && isDenseStorageType(l.storage_type))
+      await Promise.all(targets.map((l) => store.loadLayer(slug, l)))
+      for (const l of targets) {
+        canvasRef.current?.invalidateLayer(l.id)
+      }
+      setDataRevision((r) => r + 1)
+    },
+    [layers, slug, store]
+  )
+
+  const handleElevationGenerated = useCallback(
+    async (res: ElevationGenerateResult) => {
+      await reloadLayersBySlugs(res.modified_layer_slugs ?? ['elevation', 'local_relief', 'slope', 'hillshade'])
+      const lockNote =
+        res.locked_skipped_hexes > 0
+          ? ` (${res.locked_skipped_hexes.toLocaleString()} locked preserved)`
+          : ''
+      showNotice(
+        `Generated ${res.mode.replace('_', ' ')}: ${res.updated_hexes.toLocaleString()} hexes in ${res.elapsed_ms.toFixed(0)} ms${lockNote}`
+      )
+    },
+    [reloadLayersBySlugs, showNotice]
+  )
+
+  const handleHillshadeDerived = useCallback(
+    async (res: HillshadeDeriveResult) => {
+      await reloadLayersBySlugs(res.modified_layer_slugs ?? ['local_relief', 'slope', 'hillshade'])
+      const lockNote =
+        res.locked_skipped_hexes > 0
+          ? ` (${res.locked_skipped_hexes.toLocaleString()} locked preserved)`
+          : ''
+      showNotice(
+        `Recomputed derived layers in ${res.elapsed_ms.toFixed(0)} ms${lockNote}`
+      )
+    },
+    [reloadLayersBySlugs, showNotice]
+  )
+
+  const handleToggleHexLock = useCallback(
+    (layer: LayerPayload, col: number, row: number) => {
+      if (!isDenseStorageType(layer.storage_type)) return
+      const next = !store.isHexLocked(layer.id, col, row)
+      const changed = store.setHexLocked(layer.id, col, row, next)
+      if (changed) {
+        setDirtyChunkCount(store.dirtyChunkCount())
+        setDataRevision((r) => r + 1)
+        canvasRef.current?.requestRender()
+        showNotice(`${next ? 'Locked' : 'Unlocked'} (${col}, ${row}) on ${layer.name}`)
+      }
+    },
+    [store, showNotice]
+  )
+
+  const handleLockSelection = useCallback(
+    (locked: boolean) => {
+      if (!activeLayer || !isDenseStorageType(activeLayer.storage_type)) return
+      if (selectionMask.isEmpty() || !selectionMask.bounds) {
+        showNotice('Select hexes first to lock or unlock them')
+        return
+      }
+      const { minCol, maxCol, minRow, maxRow } = selectionMask.bounds
+      let changed = 0
+      for (let row = minRow; row <= maxRow; row++) {
+        for (let col = minCol; col <= maxCol; col++) {
+          if (!selectionMask.has(col, row)) continue
+          if (store.setHexLocked(activeLayer.id, col, row, locked)) {
+            changed++
+          }
+        }
+      }
+      if (changed > 0) {
+        setDirtyChunkCount(store.dirtyChunkCount())
+        setDataRevision((r) => r + 1)
+        setShowLockOverlay(true)
+        canvasRef.current?.requestRender()
+        showNotice(`${locked ? 'Locked' : 'Unlocked'} ${changed.toLocaleString()} hexes on ${activeLayer.name}`)
+      } else {
+        showNotice(`Selected hexes are already ${locked ? 'locked' : 'unlocked'}`)
+      }
+    },
+    [activeLayer, selectionMask, store, showNotice]
+  )
+
+  const handleUnlockAllOnLayer = useCallback(() => {
+    if (!activeLayer || !isDenseStorageType(activeLayer.storage_type)) return
+    const res = store.unlockAllOnLayer(activeLayer.id)
+    if (res.changed > 0) {
+      setDirtyChunkCount(store.dirtyChunkCount())
+      setDataRevision((r) => r + 1)
+      canvasRef.current?.requestRender()
+      showNotice(`Unlocked all ${res.changed.toLocaleString()} locked hexes on ${activeLayer.name}`)
+    } else {
+      showNotice(`No locked hexes on ${activeLayer.name}`)
+    }
+  }, [activeLayer, store, showNotice])
 
   const elevationLayer = useMemo(() => layers.find((l) => l.slug === 'elevation'), [layers])
   const terrainLayer = useMemo(() => layers.find((l) => l.slug === 'terrain'), [layers])
@@ -425,6 +551,26 @@ export default function Show({
       showNotice(err instanceof Error ? err.message : 'Compact failed')
     }
   }, [store, handleSave, slug, showNotice])
+
+  const handleQuickHillshade = useCallback(async () => {
+    try {
+      if (store.hasDirtyChunks()) {
+        await handleSave()
+      }
+      const res = await fetch(`/api/maps/${slug}/hillshades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ azimuth: 315, altitude: 45, z_factor: 2.5, relief_radius: 1 }),
+      })
+      const body = (await res.json()) as HillshadeDeriveResult & { error?: string }
+      if (!res.ok) {
+        throw new Error(body.error || `Hillshade failed (HTTP ${res.status})`)
+      }
+      await handleHillshadeDerived(body)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Hillshade computation failed')
+    }
+  }, [store, handleSave, slug, handleHillshadeDerived, showNotice])
 
   // Warn before closing tab with unsaved dirty chunks.
   useEffect(() => {
@@ -750,6 +896,9 @@ export default function Show({
           break
         case 'i':
           setActiveTool('sample')
+          break
+        case 'u':
+          setActiveTool('elevate')
           break
         case 'w':
           setActiveTool('river')
@@ -1462,6 +1611,16 @@ export default function Show({
                 Select by Attribute…
                 <DropdownShortcut keys="⇧⌘A" />
               </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem disabled={selectionStats.count === 0} onClick={() => handleLockSelection(true)}>
+                Lock Selected Hexes ({activeLayer?.name})
+              </DropdownItem>
+              <DropdownItem disabled={selectionStats.count === 0} onClick={() => handleLockSelection(false)}>
+                Unlock Selected Hexes ({activeLayer?.name})
+              </DropdownItem>
+              <DropdownItem onClick={handleUnlockAllOnLayer}>
+                Unlock All Hexes on {activeLayer?.name}
+              </DropdownItem>
             </DropdownMenu>
           </Dropdown>
 
@@ -1473,6 +1632,9 @@ export default function Show({
               <DropdownItem onClick={() => canvasRef.current?.fitToViewport()}>Fit Map to Viewport</DropdownItem>
               <DropdownItem onClick={() => setShowOutlines((v) => !v)}>
                 {showOutlines ? 'Hide Hex Outlines' : 'Show Hex Outlines'}
+              </DropdownItem>
+              <DropdownItem onClick={() => setShowLockOverlay((v) => !v)}>
+                {showLockOverlay ? 'Hide Hex Lock Overlay' : 'Show Hex Lock Overlay'}
               </DropdownItem>
               <DropdownDivider />
               <DropdownSection>
@@ -1516,6 +1678,12 @@ export default function Show({
               Generate
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
+              <DropdownItem onClick={() => setElevGenOpen(true)}>Generate Elevation Terrain…</DropdownItem>
+              <DropdownItem onClick={() => setHillshadeOpen(true)}>
+                Recalculate Slope, Relief &amp; Hillshade…
+              </DropdownItem>
+              <DropdownItem onClick={() => void handleQuickHillshade()}>Quick Recompute Hillshade</DropdownItem>
+              <DropdownDivider />
               <DropdownItem onClick={handleSeedSynthetic}>Seed Synthetic Preview</DropdownItem>
               <DropdownItem onClick={() => void handleRunBenchmark()}>Run 120-Frame Render Benchmark</DropdownItem>
               <DropdownDivider />
@@ -1661,6 +1829,77 @@ export default function Show({
                 }`}
               >
                 Outline
+              </button>
+            </div>
+          )}
+
+          {activeTool === 'elevate' && (
+            <div className="ml-2 flex items-center gap-2 border-l border-zinc-800 pl-3 text-zinc-400">
+              <div className="flex items-center gap-0.5">
+                {SCULPT_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSculptMode(m.id)}
+                    title={m.title}
+                    className={`rounded px-1.5 py-0.5 text-[11px] transition ${
+                      sculptMode === m.id
+                        ? 'bg-zinc-100 font-medium text-zinc-950'
+                        : 'bg-zinc-800/80 text-zinc-300 hover:bg-zinc-700'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px]">R</span>
+              <input
+                type="range"
+                min={0}
+                max={12}
+                value={brushRadius}
+                onChange={(e) => setBrushRadius(Number(e.target.value))}
+                className="h-1.5 w-14 accent-sky-400"
+                title={`Radius: ${brushRadius} hexes`}
+              />
+              <span className="text-[11px]">Str</span>
+              <input
+                type="range"
+                min={25}
+                max={500}
+                step={25}
+                value={sculptStrength}
+                onChange={(e) => setSculptStrength(Number(e.target.value))}
+                className="h-1.5 w-16 accent-sky-400"
+                title={`Strength: ${sculptStrength} m`}
+              />
+              <span className="w-11 font-mono text-[11px] text-zinc-200">{sculptStrength}m</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSculptFalloff((f) => (f === 'smooth' ? 'linear' : f === 'linear' ? 'flat' : 'smooth'))
+                }
+                className="rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 capitalize hover:bg-zinc-700"
+                title="Cycle brush falloff curve (Smooth / Linear / Flat)"
+              >
+                {sculptFalloff}
+              </button>
+              <label className="flex cursor-pointer items-center gap-1 text-[11px] text-zinc-300" title="Auto-lock sculpted hexes against future regeneration">
+                <input
+                  type="checkbox"
+                  checked={sculptAutoLock}
+                  onChange={(e) => setSculptAutoLock(e.target.checked)}
+                  className="size-3 accent-amber-400"
+                />
+                Lock
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleQuickHillshade()}
+                className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25"
+                title="Save elevation and recompute Slope, Local Relief & Hillshade"
+              >
+                Hillshade
               </button>
             </div>
           )}
@@ -1924,9 +2163,15 @@ export default function Show({
                   store={store}
                   selectionMask={selectionMask}
                   activeLayer={activeLayer}
+                  elevationLayer={elevationLayer ?? null}
                   renderLayers={renderLayers}
                   activeTool={activeTool}
                   selectSubMode={selectSubMode}
+                  sculptMode={sculptMode}
+                  sculptStrength={sculptStrength}
+                  sculptFalloff={sculptFalloff}
+                  sculptAutoLock={sculptAutoLock}
+                  showLockOverlay={showLockOverlay}
                   brushRadius={brushRadius}
                   rectOutlineOnly={rectOutlineOnly}
                   paintValue={activePaintValue}
@@ -1972,6 +2217,22 @@ export default function Show({
                     title="Reset selected hexes to layer default (Backspace)"
                   >
                     Erase
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleLockSelection(true)}
+                    className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300 hover:bg-amber-500/25"
+                    title="Lock selected hexes on active layer against regeneration"
+                  >
+                    Lock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleLockSelection(false)}
+                    className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                    title="Unlock selected hexes on active layer"
+                  >
+                    Unlock
                   </button>
                   <button
                     type="button"
@@ -2283,34 +2544,58 @@ export default function Show({
                       </div>
                     )}
                   {layers.map((l) => {
+                    const isDense = isDenseStorageType(l.storage_type)
                     const val =
-                      selectedHex && isDenseStorageType(l.storage_type)
+                      selectedHex && isDense
                         ? store.getValue(l.id, selectedHex.col, selectedHex.row)
                         : l.default_value
+                    const hexLocked = selectedHex && isDense ? store.isHexLocked(l.id, selectedHex.col, selectedHex.row) : false
                     const cat = l.categories.length > 0 ? l.categories.find((c) => c.code === val) : undefined
                     const isActive = l.slug === activeLayerSlug
                     return (
-                      <button
+                      <div
                         key={l.slug}
-                        type="button"
-                        onClick={() => selectLayer(l.slug)}
-                        className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition ${
+                        className={`flex w-full items-center justify-between gap-1 rounded px-2 py-1 text-[11px] transition ${
                           isActive
                             ? 'bg-sky-500/15 text-white ring-1 ring-sky-500/30'
                             : 'bg-zinc-950/50 hover:bg-zinc-800/70'
                         }`}
                       >
-                        <span className="truncate text-zinc-400">{l.name}</span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-zinc-200">
-                          {cat && (
-                            <span
-                              className="size-2.5 rounded-xs border border-white/15"
-                              style={{ backgroundColor: cat.color_hex }}
-                            />
-                          )}
-                          <span>{formatLayerValue(l, val)}</span>
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => selectLayer(l.slug)}
+                          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+                        >
+                          <span className="truncate text-zinc-400">{l.name}</span>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-zinc-200">
+                            {cat && (
+                              <span
+                                className="size-2.5 rounded-xs border border-white/15"
+                                style={{ backgroundColor: cat.color_hex }}
+                              />
+                            )}
+                            <span>{formatLayerValue(l, val)}</span>
+                          </span>
+                        </button>
+                        {selectedHex && isDense && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleHexLock(l, selectedHex.col, selectedHex.row)}
+                            title={
+                              hexLocked
+                                ? `Hex (${selectedHex.col},${selectedHex.row}) is locked on ${l.name} — click to unlock`
+                                : `Lock hex (${selectedHex.col},${selectedHex.row}) on ${l.name} against regeneration`
+                            }
+                            className={`ml-0.5 rounded p-0.5 transition ${
+                              hexLocked
+                                ? 'text-amber-400 hover:bg-amber-500/15'
+                                : 'text-zinc-600 hover:bg-zinc-800 hover:text-zinc-300'
+                            }`}
+                          >
+                            {hexLocked ? <LockClosedIcon className="size-3" /> : <LockOpenIcon className="size-3" />}
+                          </button>
+                        )}
+                      </div>
                     )
                   })}
                 </div>
@@ -2408,6 +2693,21 @@ export default function Show({
         dirtyChunkCount={dirtyChunkCount}
         onBeforeExport={handleSave}
         onClose={() => setExportDialogOpen(false)}
+      />
+      <ElevationGenerateDialog
+        slug={slug}
+        open={elevGenOpen}
+        lockedElevationCount={elevationLayer ? store.lockedHexCount(elevationLayer.id) : 0}
+        onClose={() => setElevGenOpen(false)}
+        onBeforeGenerate={handleSave}
+        onGenerated={handleElevationGenerated}
+      />
+      <HillshadeDialog
+        slug={slug}
+        open={hillshadeOpen}
+        onClose={() => setHillshadeOpen(false)}
+        onBeforeDerive={handleSave}
+        onDerived={handleHillshadeDerived}
       />
     </div>
   )
