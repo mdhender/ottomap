@@ -14,6 +14,7 @@ interface FeaturePaletteProps {
   symbols: MapSymbol[]
   riverWidth: number
   riverName: string
+  riverLocked: boolean
   borderKind: Exclude<EdgeKind, 'river'>
   borderName: string
   vertexKind: VertexKind
@@ -26,6 +27,7 @@ interface FeaturePaletteProps {
   selectedPoint: MapPoint | null
   onRiverWidthChange: (w: number) => void
   onRiverNameChange: (name: string) => void
+  onRiverLockedChange: (locked: boolean) => void
   onBorderKindChange: (kind: Exclude<EdgeKind, 'river'>) => void
   onBorderNameChange: (name: string) => void
   onVertexKindChange: (kind: VertexKind) => void
@@ -46,6 +48,7 @@ export function FeaturePalette({
   symbols,
   riverWidth,
   riverName,
+  riverLocked,
   borderKind,
   borderName,
   vertexKind,
@@ -58,6 +61,7 @@ export function FeaturePalette({
   selectedPoint,
   onRiverWidthChange,
   onRiverNameChange,
+  onRiverLockedChange,
   onBorderKindChange,
   onBorderNameChange,
   onVertexKindChange,
@@ -101,6 +105,15 @@ export function FeaturePalette({
             className="h-1.5 w-full accent-sky-400"
           />
         </div>
+        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-zinc-300">
+          <input
+            type="checkbox"
+            checked={riverLocked}
+            onChange={(e) => onRiverLockedChange(e.target.checked)}
+            className="size-3.5 rounded border-zinc-700 bg-zinc-900 accent-amber-400"
+          />
+          <span>Lock placed rivers (preserve on regenerate)</span>
+        </label>
         <p className="text-[10px] text-zinc-500">
           Click or drag along hex borders to place canonical river edges. Hold <span className="font-mono text-zinc-300">Alt</span> + click/drag to erase.
         </p>

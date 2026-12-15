@@ -8,15 +8,18 @@ import (
 
 	"app/handlers/categories"
 	"app/handlers/chunks"
+	"app/handlers/climates"
 	"app/handlers/compactions"
 	"app/handlers/edges"
 	"app/handlers/elevations"
 	"app/handlers/exportplans"
 	"app/handlers/exports"
 	"app/handlers/hillshades"
+	"app/handlers/hydrologies"
 	"app/handlers/layers"
 	"app/handlers/paths"
 	"app/handlers/points"
+	"app/handlers/simulations"
 	"app/handlers/symbols"
 	"app/handlers/vertices"
 	"app/handlers/views"
@@ -65,6 +68,9 @@ func API(route *routing.Router, cfg *config.Config) {
 	route.Post("/maps/{map}/compact", compactions.Store)
 	route.Post("/maps/{map}/elevations", elevations.Store)
 	route.Post("/maps/{map}/hillshades", hillshades.Store)
+	route.Post("/maps/{map}/hydrology", hydrologies.Store)
+	route.Post("/maps/{map}/climate", climates.Store)
+	route.Get("/maps/{map}/simulations/{simulation}", simulations.Show)
 	route.Post("/maps/{map}/exports/plan", exportplans.Store)
 	route.Post("/maps/{map}/exports", exports.Store)
 }

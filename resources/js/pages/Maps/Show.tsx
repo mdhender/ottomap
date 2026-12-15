@@ -33,6 +33,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { CategoryDialog } from '../../components/CategoryDialog'
+import { ClimateDialog, type ClimateResult } from '../../components/ClimateDialog'
 import {
   ElevationGenerateDialog,
   type ElevationGenerateResult,
@@ -43,6 +44,7 @@ import {
   HillshadeDialog,
   type HillshadeDeriveResult,
 } from '../../components/HillshadeDialog'
+import { HydrologyDialog, type HydrologyResult } from '../../components/HydrologyDialog'
 import {
   MapCanvas,
   type EditorToolId,
@@ -284,6 +286,7 @@ export default function Show({
   // Feature tool parameters
   const [riverWidth, setRiverWidth] = useState(1.5)
   const [riverName, setRiverName] = useState('')
+  const [riverLocked, setRiverLocked] = useState(false)
   const [borderKind, setBorderKind] = useState<Exclude<EdgeKind, 'river'>>('border')
   const [borderName, setBorderName] = useState('')
   const [vertexKind, setVertexKind] = useState<VertexKind>('junction')
@@ -301,6 +304,8 @@ export default function Show({
   const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('pdf')
   const [elevGenOpen, setElevGenOpen] = useState(false)
   const [hillshadeOpen, setHillshadeOpen] = useState(false)
+  const [hydrologyOpen, setHydrologyOpen] = useState(false)
+  const [climateOpen, setClimateOpen] = useState(false)
 
   const [activeLayerSlug, setActiveLayerSlug] = useState<string>(
     initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
@@ -407,6 +412,54 @@ export default function Show({
           : ''
       showNotice(
         `Recomputed derived layers in ${res.elapsed_ms.toFixed(0)} ms${lockNote}`
+      )
+    },
+    [reloadLayersBySlugs, showNotice]
+  )
+
+  const handleHydrologyCompleted = useCallback(
+    async (res: HydrologyResult) => {
+      await reloadLayersBySlugs(
+        res.modified_layer_slugs?.length
+          ? res.modified_layer_slugs
+          : ['coastal_proximity', 'drainage_dir', 'flow_accum', 'drainage_basin']
+      )
+      const [edgesRes, vertsRes] = await Promise.all([
+        fetch(`/api/maps/${slug}/edges`),
+        fetch(`/api/maps/${slug}/vertices`),
+      ])
+      if (edgesRes.ok) {
+        const nextEdges = (await edgesRes.json()) as MapEdge[]
+        setEdges(nextEdges)
+      }
+      if (vertsRes.ok) {
+        const nextVerts = (await vertsRes.json()) as MapVertex[]
+        setVertices(nextVerts)
+      }
+      const lockNote =
+        res.locked_skipped_hexes > 0 || res.locked_rivers_kept > 0
+          ? ` (${res.locked_skipped_hexes.toLocaleString()} locked hexes, ${res.locked_rivers_kept} locked rivers preserved)`
+          : ''
+      showNotice(
+        `Hydrology complete: ${res.basin_count.toLocaleString()} basins, ${res.river_edges_written.toLocaleString()} river edges in ${res.elapsed_ms.toFixed(0)} ms${lockNote}`
+      )
+    },
+    [reloadLayersBySlugs, slug, showNotice]
+  )
+
+  const handleClimateCompleted = useCallback(
+    async (res: ClimateResult) => {
+      await reloadLayersBySlugs(
+        res.modified_layer_slugs?.length
+          ? res.modified_layer_slugs
+          : ['temperature', 'precipitation', 'biome', 'natural_land_cover']
+      )
+      const lockNote =
+        res.locked_skipped_hexes > 0
+          ? ` (${res.locked_skipped_hexes.toLocaleString()} locked preserved)`
+          : ''
+      showNotice(
+        `Climate complete: ${res.distinct_biomes} biomes, mean ${res.mean_temp_c.toFixed(1)}°C / ${Math.round(res.mean_precip_mm)} mm in ${res.elapsed_ms.toFixed(0)} ms${lockNote}`
       )
     },
     [reloadLayersBySlugs, showNotice]
@@ -1081,6 +1134,7 @@ export default function Show({
             kind,
             name: activeTool === 'river' ? riverName.trim() : borderName.trim(),
             width: activeTool === 'river' ? riverWidth : 1.2,
+            is_locked: activeTool === 'river' ? riverLocked : false,
           }),
         })
         if (!res.ok) return
@@ -1101,7 +1155,7 @@ export default function Show({
         showNotice('Failed to save edge')
       }
     },
-    [activeTool, borderKind, edges, slug, riverName, borderName, riverWidth, showNotice]
+    [activeTool, borderKind, edges, slug, riverName, borderName, riverWidth, riverLocked, showNotice]
   )
 
   const handleVertexAction = useCallback(
@@ -1275,6 +1329,26 @@ export default function Show({
         showNotice('Deleted edge')
       } catch {
         showNotice('Failed to delete edge')
+      }
+    },
+    [slug, showNotice]
+  )
+
+  const handleToggleEdgeLock = useCallback(
+    async (edge: MapEdge) => {
+      try {
+        const nextLocked = !edge.is_locked
+        const res = await fetch(`/api/maps/${slug}/edges/${edge.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_locked: nextLocked }),
+        })
+        if (!res.ok) return
+        const updated = (await res.json()) as MapEdge
+        setEdges((prev) => prev.map((e) => (e.id === updated.id ? updated : e)))
+        showNotice(nextLocked ? `Locked ${edge.kind} edge` : `Unlocked ${edge.kind} edge`)
+      } catch {
+        showNotice('Failed to update edge lock')
       }
     },
     [slug, showNotice]
@@ -1687,8 +1761,8 @@ export default function Show({
               <DropdownItem onClick={handleSeedSynthetic}>Seed Synthetic Preview</DropdownItem>
               <DropdownItem onClick={() => void handleRunBenchmark()}>Run 120-Frame Render Benchmark</DropdownItem>
               <DropdownDivider />
-              <DropdownItem disabled>Drainage &amp; Basins</DropdownItem>
-              <DropdownItem disabled>Rainfall &amp; Biomes</DropdownItem>
+              <DropdownItem onClick={() => setHydrologyOpen(true)}>Drainage &amp; Basins…</DropdownItem>
+              <DropdownItem onClick={() => setClimateOpen(true)}>Rainfall &amp; Biomes…</DropdownItem>
             </DropdownMenu>
           </Dropdown>
 
@@ -2362,6 +2436,7 @@ export default function Show({
                     symbols={symbols}
                     riverWidth={riverWidth}
                     riverName={riverName}
+                    riverLocked={riverLocked}
                     borderKind={borderKind}
                     borderName={borderName}
                     vertexKind={vertexKind}
@@ -2374,6 +2449,7 @@ export default function Show({
                     selectedPoint={selectedPoint}
                     onRiverWidthChange={setRiverWidth}
                     onRiverNameChange={setRiverName}
+                    onRiverLockedChange={setRiverLocked}
                     onBorderKindChange={setBorderKind}
                     onBorderNameChange={setBorderName}
                     onVertexKindChange={setVertexKind}
@@ -2499,14 +2575,32 @@ export default function Show({
                               ━ {e.kind}
                               {e.name ? ` · ${e.name}` : ` (${e.q},${e.r}:${e.dir})`}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteEdgeById(e.id)}
-                              className="text-zinc-500 hover:text-red-400"
-                              title="Delete canonical edge"
-                            >
-                              <TrashIcon className="size-3" />
-                            </button>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleEdgeLock(e)}
+                                className={
+                                  e.is_locked
+                                    ? 'text-amber-400 hover:text-amber-300'
+                                    : 'text-zinc-500 hover:text-zinc-200'
+                                }
+                                title={e.is_locked ? 'Unlock edge (allow regeneration)' : 'Lock edge (preserve on regeneration)'}
+                              >
+                                {e.is_locked ? (
+                                  <LockClosedIcon className="size-3" />
+                                ) : (
+                                  <LockOpenIcon className="size-3" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteEdgeById(e.id)}
+                                className="text-zinc-500 hover:text-red-400"
+                                title="Delete canonical edge"
+                              >
+                                <TrashIcon className="size-3" />
+                              </button>
+                            </div>
                           </div>
                         ))}
                         {inspectedFeatures.vertices.map((v) => (
@@ -2708,6 +2802,20 @@ export default function Show({
         onClose={() => setHillshadeOpen(false)}
         onBeforeDerive={handleSave}
         onDerived={handleHillshadeDerived}
+      />
+      <HydrologyDialog
+        slug={slug}
+        open={hydrologyOpen}
+        onClose={() => setHydrologyOpen(false)}
+        onBeforeRun={handleSave}
+        onCompleted={handleHydrologyCompleted}
+      />
+      <ClimateDialog
+        slug={slug}
+        open={climateOpen}
+        onClose={() => setClimateOpen(false)}
+        onBeforeRun={handleSave}
+        onCompleted={handleClimateCompleted}
       />
     </div>
   )

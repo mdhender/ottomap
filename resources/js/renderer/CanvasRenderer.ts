@@ -100,6 +100,10 @@ type NumericRampKind =
   | 'local_relief'
   | 'temperature'
   | 'precipitation'
+  | 'flow_accum'
+  | 'drainage_basin'
+  | 'drainage_dir'
+  | 'coastal_proximity'
   | 'percent'
   | 'generic'
 
@@ -178,6 +182,48 @@ function numericRgb(val: number, kind: NumericRampKind): [number, number, number
     if (t < 0.5) return lerpRgb(t * 2, 214, 188, 124, 94, 186, 145)
     return lerpRgb((t - 0.5) * 2, 94, 186, 145, 29, 78, 216)
   }
+  if (kind === 'flow_accum') {
+    if (val <= 0) return [18, 34, 54]
+    const t = Math.max(0, Math.min(1, Math.log10(val + 1) / 3.5))
+    if (t < 0.5) return lerpRgb(t * 2, 30, 58, 92, 56, 189, 248)
+    return lerpRgb((t - 0.5) * 2, 56, 189, 248, 224, 242, 254)
+  }
+  if (kind === 'drainage_basin') {
+    if (val <= 0) return [24, 56, 88]
+    const h = ((Math.imul(val | 0, 2654435761) >>> 0) % 360) / 60
+    const s = 0.55
+    const v = 0.78
+    const c = v * s
+    const x = c * (1 - Math.abs((h % 2) - 1))
+    const m = v - c
+    let r = 0
+    let g = 0
+    let b = 0
+    if (h < 1) [r, g, b] = [c, x, 0]
+    else if (h < 2) [r, g, b] = [x, c, 0]
+    else if (h < 3) [r, g, b] = [0, c, x]
+    else if (h < 4) [r, g, b] = [0, x, c]
+    else if (h < 5) [r, g, b] = [x, 0, c]
+    else [r, g, b] = [c, 0, x]
+    return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)]
+  }
+  if (kind === 'drainage_dir') {
+    const dirPalette: [number, number, number][] = [
+      [239, 68, 68],
+      [245, 158, 11],
+      [34, 197, 94],
+      [6, 182, 212],
+      [59, 130, 246],
+      [168, 85, 247],
+    ]
+    if (val >= 0 && val < 6) return dirPalette[val | 0]
+    return [30, 41, 59]
+  }
+  if (kind === 'coastal_proximity') {
+    if (val <= 0) return [31, 83, 128]
+    const t = Math.max(0, Math.min(1, val / 60))
+    return lerpRgb(t, 45, 212, 191, 217, 119, 6)
+  }
   if (kind === 'percent') {
     const t = Math.max(0, Math.min(1, val / 100))
     return lerpRgb(t, 168, 138, 102, 56, 161, 105)
@@ -204,6 +250,10 @@ function buildPalette(layer: LayerPayload): ColorPalette {
     else if (layer.slug === 'local_relief') numericRamp = 'local_relief'
     else if (layer.slug === 'temperature') numericRamp = 'temperature'
     else if (layer.slug === 'precipitation') numericRamp = 'precipitation'
+    else if (layer.slug === 'flow_accum') numericRamp = 'flow_accum'
+    else if (layer.slug === 'drainage_basin') numericRamp = 'drainage_basin'
+    else if (layer.slug === 'drainage_dir') numericRamp = 'drainage_dir'
+    else if (layer.slug === 'coastal_proximity') numericRamp = 'coastal_proximity'
     else if (layer.unit === '%') numericRamp = 'percent'
     else numericRamp = 'generic'
   }

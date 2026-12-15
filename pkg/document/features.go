@@ -227,6 +227,90 @@ func (d *Document) DeleteEdge(id int64) error {
 	return d.deleteByID("edges", id)
 }
 
+// ReplaceUnlockedEdgesByKind replaces all unlocked edges of the given kind in a single
+// transaction, preserving any locked edges (is_locked = 1) verbatim.
+// Returns (insertedOrUpdatedCount, lockedPreservedCount, error).
+func (d *Document) ReplaceUnlockedEdgesByKind(kind string, edges []Edge) (int, int, error) {
+	kind = normalizeEdgeKind(kind)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+
+	type edgeKey struct {
+		q, r, dir int
+	}
+	lockedKeys := make(map[edgeKey]struct{})
+	rows, err := tx.Query(`SELECT q, r, dir FROM edges WHERE kind = ? AND is_locked = 1`, kind)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, fmt.Errorf("query locked edges: %w", err)
+	}
+	for rows.Next() {
+		var k edgeKey
+		if err := rows.Scan(&k.q, &k.r, &k.dir); err != nil {
+			rows.Close()
+			_ = tx.Rollback()
+			return 0, 0, err
+		}
+		lockedKeys[k] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	rows.Close()
+
+	if _, err := tx.Exec(`DELETE FROM edges WHERE kind = ? AND is_locked = 0`, kind); err != nil {
+		_ = tx.Rollback()
+		return 0, 0, fmt.Errorf("delete unlocked edges: %w", err)
+	}
+
+	stmt, err := tx.Prepare(
+		`INSERT INTO edges (q, r, dir, kind, name, width, is_locked, properties_json)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+		 ON CONFLICT(q, r, dir, kind) DO UPDATE SET
+		     name = excluded.name,
+		     width = excluded.width,
+		     properties_json = excluded.properties_json
+		 WHERE edges.is_locked = 0`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	defer stmt.Close()
+
+	written := 0
+	for _, e := range edges {
+		cq, cr, cdir := d.CanonicalizeEdge(e.Q, e.R, e.Dir)
+		if _, isLocked := lockedKeys[edgeKey{cq, cr, cdir}]; isLocked {
+			continue
+		}
+		w := e.Width
+		if w <= 0 {
+			w = 1.0
+		}
+		props := normalizeJSON(e.PropertiesJSON, "{}")
+		if _, err := stmt.Exec(cq, cr, cdir, kind, strings.TrimSpace(e.Name), w, props); err != nil {
+			_ = tx.Rollback()
+			return 0, 0, fmt.Errorf("insert edge: %w", err)
+		}
+		written++
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE map_meta SET updated_at = ? WHERE id = 1`, now); err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return written, len(lockedKeys), nil
+}
+
 func (d *Document) Vertices() ([]Vertex, error) {
 	rows, err := d.db.Query(
 		`SELECT id, q, r, corner, kind, name, properties_json FROM vertices ORDER BY id`,
@@ -299,6 +383,60 @@ func (d *Document) UpsertVertex(v Vertex, canonicalize bool) (Vertex, error) {
 
 func (d *Document) DeleteVertex(id int64) error {
 	return d.deleteByID("vertices", id)
+}
+
+// ReplaceVerticesByKind replaces all vertices matching any of the provided kinds in a single transaction.
+func (d *Document) ReplaceVerticesByKind(kinds []string, vertices []Vertex, canonicalize bool) (int, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+
+	for _, kind := range kinds {
+		nk := normalizeVertexKind(kind)
+		if _, err := tx.Exec(`DELETE FROM vertices WHERE kind = ?`, nk); err != nil {
+			_ = tx.Rollback()
+			return 0, fmt.Errorf("delete vertices %q: %w", nk, err)
+		}
+	}
+
+	stmt, err := tx.Prepare(
+		`INSERT INTO vertices (q, r, corner, kind, name, properties_json)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(q, r, corner, kind) DO UPDATE SET
+		     name = excluded.name,
+		     properties_json = excluded.properties_json`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	defer stmt.Close()
+
+	written := 0
+	for _, v := range vertices {
+		nk := normalizeVertexKind(v.Kind)
+		cq, cr, slot := v.Q, v.R, v.Corner
+		if canonicalize || slot < 0 || slot > 1 {
+			cq, cr, slot = d.CanonicalizeVertex(v.Q, v.R, v.Corner)
+		}
+		props := normalizeJSON(v.PropertiesJSON, "{}")
+		if _, err := stmt.Exec(cq, cr, slot, nk, strings.TrimSpace(v.Name), props); err != nil {
+			_ = tx.Rollback()
+			return 0, fmt.Errorf("insert vertex: %w", err)
+		}
+		written++
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE map_meta SET updated_at = ? WHERE id = 1`, now); err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return written, nil
 }
 
 func (d *Document) Points() ([]PointFeature, error) {
