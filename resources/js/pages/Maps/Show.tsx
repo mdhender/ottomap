@@ -33,6 +33,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { CategoryDialog } from '../../components/CategoryDialog'
+import { ExportDialog, type ExportFormat } from '../../components/ExportDialog'
 import { FeaturePalette } from '../../components/FeaturePalette'
 import {
   MapCanvas,
@@ -276,6 +277,8 @@ export default function Show({
 
   const [viewDialogOpen, setViewDialogOpen] = useState(false)
   const [symbolDialogOpen, setSymbolDialogOpen] = useState(false)
+  const [exportDialogOpen, setExportDialogOpen] = useState(false)
+  const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('pdf')
 
   const [activeLayerSlug, setActiveLayerSlug] = useState<string>(
     initialLayers.find((l) => l.slug === 'terrain')?.slug ?? initialLayers[0]?.slug ?? ''
@@ -1526,9 +1529,39 @@ export default function Show({
               Export
             </DropdownButton>
             <DropdownMenu anchor="bottom start">
-              <DropdownItem disabled>Print / Export PDF…</DropdownItem>
-              <DropdownItem disabled>Export SVG…</DropdownItem>
-              <DropdownItem disabled>Export PNG…</DropdownItem>
+              <DropdownItem
+                onClick={() => {
+                  setExportInitialFormat('pdf')
+                  setExportDialogOpen(true)
+                }}
+              >
+                Print / Export PDF…
+              </DropdownItem>
+              <DropdownItem
+                onClick={() => {
+                  setExportInitialFormat('svg')
+                  setExportDialogOpen(true)
+                }}
+              >
+                Export SVG…
+              </DropdownItem>
+              <DropdownItem
+                onClick={() => {
+                  setExportInitialFormat('png')
+                  setExportDialogOpen(true)
+                }}
+              >
+                Export PNG…
+              </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem
+                onClick={() => {
+                  setExportInitialFormat('json')
+                  setExportDialogOpen(true)
+                }}
+              >
+                Export Game Data (JSON)…
+              </DropdownItem>
             </DropdownMenu>
           </Dropdown>
         </div>
@@ -2362,6 +2395,19 @@ export default function Show({
         open={symbolDialogOpen}
         onClose={() => setSymbolDialogOpen(false)}
         onCreated={handleSymbolCreated}
+      />
+      <ExportDialog
+        slug={slug}
+        meta={meta}
+        views={views}
+        activeViewSlug={activeViewSlug}
+        visibleLayers={Array.from(visibleLayers)}
+        layerOpacity={layerOpacity}
+        open={exportDialogOpen}
+        initialFormat={exportInitialFormat}
+        dirtyChunkCount={dirtyChunkCount}
+        onBeforeExport={handleSave}
+        onClose={() => setExportDialogOpen(false)}
       />
     </div>
   )
