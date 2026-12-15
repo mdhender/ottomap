@@ -1,0 +1,22 @@
+ottomap.com, www.ottomap.com {
+	encode zstd gzip
+
+	@www host www.ottomap.com
+	redir @www https://ottomap.com{uri} permanent
+
+	request_body {
+		max_size 110MB
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		health_uri /up
+		health_interval 30s
+		health_timeout 5s
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}

@@ -605,6 +605,23 @@ export default function Show({
     }
   }, [store, handleSave, slug, showNotice])
 
+  const handleDownloadOttomap = useCallback(async () => {
+    try {
+      if (store.hasDirtyChunks()) {
+        await handleSave()
+      }
+      const a = document.createElement('a')
+      a.href = `/maps/${slug}/download`
+      a.download = `${slug}.ottomap`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      showNotice(`Downloading ${slug}.ottomap`)
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Download failed')
+    }
+  }, [store, handleSave, slug, showNotice])
+
   const handleQuickHillshade = useCallback(async () => {
     try {
       if (store.hasDirtyChunks()) {
@@ -1628,6 +1645,7 @@ export default function Show({
                 <DropdownShortcut keys="⌘S" />
               </DropdownItem>
               <DropdownItem onClick={() => void handleCompact()}>Compact .ottomap</DropdownItem>
+              <DropdownItem onClick={() => void handleDownloadOttomap()}>Download .ottomap</DropdownItem>
             </DropdownMenu>
           </Dropdown>
 

@@ -33,7 +33,8 @@ type ExportMap struct {
 	showGrid    bool
 }
 
-func (*ExportMap) Name() string { return "map:export" }
+func (*ExportMap) Name() string      { return "map:export" }
+func (*ExportMap) Aliases() []string { return []string{"export-pdf"} }
 func (*ExportMap) Description() string {
 	return "Export an .ottomap file to vector PDF, SVG, high-DPI PNG, or JSON"
 }

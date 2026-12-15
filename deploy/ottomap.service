@@ -1,0 +1,23 @@
+[Unit]
+Description=Ottomap Hex Cartography Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ottomap
+Group=ottomap
+WorkingDirectory=/opt/ottomap
+EnvironmentFile=/etc/ottomap/ottomap.env
+ExecStart=/opt/ottomap/ottomap
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ottomap /var/lib/ottomap
+
+[Install]
+WantedBy=multi-user.target

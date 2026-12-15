@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -250,6 +251,19 @@ func (d *Document) Compact() error {
 		if _, err := d.db.Exec(pragma); err != nil {
 			return fmt.Errorf("compact %q: %w", pragma, err)
 		}
+	}
+	return nil
+}
+
+// ExportSnapshot writes a self-contained, single-file copy of the document to
+// destPath using SQLite VACUUM INTO so active WAL readers/writers are undisturbed
+// and no -wal/-shm sidecar files are required.
+func (d *Document) ExportSnapshot(destPath string) error {
+	if err := os.Remove(destPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove existing snapshot %s: %w", destPath, err)
+	}
+	if _, err := d.db.Exec("VACUUM INTO ?", destPath); err != nil {
+		return fmt.Errorf("vacuum snapshot: %w", err)
 	}
 	return nil
 }

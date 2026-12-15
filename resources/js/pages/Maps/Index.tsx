@@ -1,6 +1,6 @@
 import { Head, router } from '@inertiajs/react'
-import { MapIcon, PlusIcon, TrashIcon } from '@heroicons/react/20/solid'
-import { useState } from 'react'
+import { ArrowDownTrayIcon, ArrowUpTrayIcon, MapIcon, PlusIcon, TrashIcon } from '@heroicons/react/20/solid'
+import { type ChangeEvent, useRef, useState } from 'react'
 import { NewMapDialog } from '../../components/NewMapDialog'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -12,6 +12,7 @@ import type { MapSummary } from '../../types/map'
 
 interface IndexProps {
   maps: MapSummary[]
+  hosted?: boolean
 }
 
 function formatBytes(bytes: number): string {
@@ -20,8 +21,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
-export default function Index({ maps }: IndexProps) {
+export default function Index({ maps, hosted = false }: IndexProps) {
   const [newMapOpen, setNewMapOpen] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   function handleDelete(slug: string, name: string) {
     if (!window.confirm(`Delete "${name}" (${slug}.ottomap)? This cannot be undone.`)) {
@@ -30,9 +34,40 @@ export default function Index({ maps }: IndexProps) {
     router.delete(`/maps/${slug}`)
   }
 
+  function handleUploadChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+
+    setUploading(true)
+    setUploadError(null)
+    router.post(
+      '/map-imports',
+      { file },
+      {
+        forceFormData: true,
+        onError: (errors) => {
+          const msg = Object.values(errors)[0]
+          setUploadError(typeof msg === 'string' ? msg : 'Could not upload .ottomap file.')
+        },
+        onFinish: () => {
+          setUploading(false)
+        },
+      },
+    )
+  }
+
   return (
     <div className="min-h-screen bg-zinc-50 text-zinc-950 dark:bg-zinc-950 dark:text-white">
       <Head title="Ottomap — Hex World Atlas" />
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".ottomap,application/octet-stream"
+        className="hidden"
+        onChange={handleUploadChange}
+      />
 
       <header className="border-b border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
@@ -48,16 +83,28 @@ export default function Index({ maps }: IndexProps) {
             </div>
           </div>
 
-          <Button onClick={() => setNewMapOpen(true)}>
-            <PlusIcon className="size-4" />
-            New Map
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button outline disabled={uploading} onClick={() => fileInputRef.current?.click()}>
+              <ArrowUpTrayIcon className="size-4" />
+              {uploading ? 'Uploading…' : 'Upload .ottomap'}
+            </Button>
+            <Button onClick={() => setNewMapOpen(true)}>
+              <PlusIcon className="size-4" />
+              New Map
+            </Button>
+          </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-6xl px-6 py-8">
+        {uploadError && (
+          <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+            {uploadError}
+          </div>
+        )}
+
         <div className="flex items-baseline justify-between">
-          <Subheading>Local Maps</Subheading>
+          <Subheading>{hosted ? 'Workspace Maps' : 'Local Maps'}</Subheading>
           <Text className="text-xs">
             {maps.length} {maps.length === 1 ? 'document' : 'documents'}
           </Text>
@@ -71,10 +118,14 @@ export default function Index({ maps }: IndexProps) {
               No maps yet
             </Heading>
             <Text className="mt-1 max-w-md">
-              Create your first <code className="font-mono text-xs">.ottomap</code> SQLite world document to open the
-              hex editor.
+              Create your first <code className="font-mono text-xs">.ottomap</code> SQLite world document or upload an
+              existing file to open the hex editor.
             </Text>
-            <div className="mt-6">
+            <div className="mt-6 flex items-center gap-3">
+              <Button outline disabled={uploading} onClick={() => fileInputRef.current?.click()}>
+                <ArrowUpTrayIcon className="size-4" />
+                Upload .ottomap
+              </Button>
               <Button onClick={() => setNewMapOpen(true)}>
                 <PlusIcon className="size-4" />
                 Create Your First Map
@@ -131,14 +182,24 @@ export default function Index({ maps }: IndexProps) {
                   <Button href={`/maps/${m.slug}`} outline className="text-xs">
                     Open Editor
                   </Button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(m.slug, m.name)}
-                    className="rounded p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
-                    title="Delete map"
-                  >
-                    <TrashIcon className="size-4" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <a
+                      href={`/maps/${m.slug}/download`}
+                      download={`${m.slug}.ottomap`}
+                      className="rounded p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      title="Download .ottomap"
+                    >
+                      <ArrowDownTrayIcon className="size-4" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(m.slug, m.name)}
+                      className="rounded p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                      title="Delete map"
+                    >
+                      <TrashIcon className="size-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

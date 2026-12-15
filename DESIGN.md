@@ -566,8 +566,8 @@ Printing is a first-class backend capability in `pkg/export`:
 ### 2. Hosted Application (`ottomap.com`)
 
 - Deployed as a standard Laravel Go service behind Caddy on DigitalOcean.
-- **Phase 1 (Stateless/Accountless):** Users create a new map or upload an existing `.ottomap` file into an ephemeral server working directory (`storage/`), edit in the browser, run server-side generators/PDF exports, and download the updated `.ottomap` file.
-- **Phase 2 (Optional Accounts & Cloud Library):** Enable Laravel Go's built-in authentication, database models, and S3-compatible `storage` driver without changing the editor or `pkg/`.
+- **Phase 1 (Stateless/Accountless — Milestone 10):** Users create a new map or upload an existing `.ottomap` file into an ephemeral server working directory (`storage/`), edit in the browser, run server-side generators/PDF exports, and download the updated `.ottomap` file.
+- **Phase 2 (Optional Accounts & Cloud Library — Milestone 11):** Enable Laravel Go's built-in authentication, database models, and S3-compatible `storage` driver without changing the editor or `pkg/`.
 
 ---
 
@@ -584,7 +584,8 @@ Printing is a first-class backend capability in `pkg/export`:
 | **7. Printing & Export** | Vector PDF, SVG, and PNG export in `pkg/export` with fixed physical hex sizing (1-inch hexes), multipage tiling, overlap, registration marks, scale bar, and legend. | Printed PDF hexes measure accurately at 100% scale. |
 | **8. Elevation & Hillshading** | Elevation sculpting tools (raise/lower/smooth/noise, mountain ranges, valley carving), derived slope & hillshade layers, and per-hex lock bitmasks. | Regenerating hillshade/elevation respects locked hexes. |
 | **9. Hydrology & Climate** | Go `pkg/hydrology` (drainage direction, flow accumulation, basins, river edge extraction) and `pkg/climate` (rainfall, temperature, biome derivation) via async jobs. | End-to-end generation on a 500 × 500 map preserves hand-locked cells. |
-| **10. Local Binary & Hosted Packaging** | Single-binary `ottomap` distribution with embedded assets + auto-launch browser, plus Caddy deployment config for `ottomap.com`. | Binary runs offline on a clean macOS machine with zero external dependencies. |
+| **10. Local Binary & Hosted Packaging** | Single-binary `ottomap` distribution with embedded assets + auto-launch browser, plus stateless/accountless hosted packaging (upload/download `.ottomap` + Caddy deployment config for `ottomap.com`). | Binary runs offline on a clean macOS machine with zero external dependencies; hosted Phase 1 uploads, edits, and downloads a self-contained `.ottomap` file. |
+| **11. Hosted Accounts & Cloud Library** | Optional user authentication, app-level database models/migrations for user map libraries, and S3-compatible `storage` driver for persistent cloud `.ottomap` files without changing the editor or `pkg/`. | Authenticated users can save, reopen, and manage `.ottomap` files in cloud storage while unauthenticated/local workflows continue unchanged. |
 
 ---
 
@@ -593,7 +594,7 @@ Printing is a first-class backend capability in `pkg/export`:
 1. **Hex Geometry Package (`pkg/hex` vs `github.com/maloquacious/hexg`):**  
    Evaluate `github.com/maloquacious/hexg` at the start of Milestone 1. Adopt or wrap it if it cleanly supports axial/cube/offset coordinates, flat-top & pointy-top orientations, horizontal/vertical wrapping, and canonical hex/edge/vertex addressing; otherwise implement a dedicated, zero-dependency `pkg/hex` tailored to Ottomap.
 2. **Primary Deployment Target (Local Single-Binary First):**  
-   Milestones 1–9 target the **local single-binary workflow** (`ottomap [file.ottomap]`), reading and writing `.ottomap` SQLite files directly on disk with embedded frontend assets and zero external services. Hosted deployment (`ottomap.com`) is deferred to Milestone 10.
+   Milestones 1–9 target the **local single-binary workflow** (`ottomap [file.ottomap]`), reading and writing `.ottomap` SQLite files directly on disk with embedded frontend assets and zero external services. Stateless hosted deployment (`ottomap.com`) is in Milestone 10, and optional accounts/cloud storage are deferred to Milestone 11.
 3. **Chunk Compression Policy (Raw on Edit, `zstd` on Compact/Export):**  
    Store `layer_chunks` as `encoding = 'raw'` during active editing (fastest SQLite WAL commits, zero JS decompression overhead) and `encoding = 'const'` for uniform chunks. Run `zstd` compression and WAL checkpointing on explicit **Compact** or **Export/Share** operations so portable `.ottomap` files stay compact (~6–8 MB for 1M hexes).
 4. **UI Component Kit (Tailwind Catalyst + Headless UI):**  

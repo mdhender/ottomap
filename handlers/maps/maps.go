@@ -2,11 +2,9 @@ package maps
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -19,8 +17,6 @@ import (
 	"app/pkg/hex"
 	"app/services"
 )
-
-var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
 
 type MapSummary struct {
 	Slug          string           `json:"slug"`
@@ -143,7 +139,7 @@ func Store(r *web.Request) *web.Response {
 		origin = hex.OriginUpperLeft
 	}
 
-	slug, path, err := allocateSlug(svc, form.Name)
+	slug, path, err := svc.AllocateSlug(form.Name)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -267,29 +263,4 @@ func Destroy(r *web.Request) *web.Response {
 	}
 
 	return web.RedirectRoute("maps.index")
-}
-
-func allocateSlug(svc *services.Services, name string) (string, string, error) {
-	base := strings.Trim(nonSlugChars.ReplaceAllString(strings.ToLower(name), "-"), "-")
-	if base == "" {
-		base = "untitled-map"
-	}
-	if len(base) > 96 {
-		base = strings.TrimRight(base[:96], "-")
-	}
-
-	for i := 1; i < 1000; i++ {
-		slug := base
-		if i > 1 {
-			slug = fmt.Sprintf("%s-%d", base, i)
-		}
-		path, err := svc.MapPath(slug)
-		if err != nil {
-			return "", "", err
-		}
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return slug, path, nil
-		}
-	}
-	return "", "", errors.New("could not allocate unique map filename")
 }
