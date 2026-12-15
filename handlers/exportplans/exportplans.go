@@ -20,9 +20,12 @@ func Store(r *web.Request) *web.Response {
 
 	slug := r.PathValue("map")
 	svc := services.From(r)
-	path, err := svc.MapPath(slug)
+	path, err := svc.ResolveMapPath(r, slug)
 	if err != nil {
-		return web.Abort(http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
 	}
 
 	doc, err := document.Open(path)

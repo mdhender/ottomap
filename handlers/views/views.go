@@ -119,9 +119,12 @@ func Destroy(r *web.Request) *web.Response {
 func openMap(r *web.Request) (*document.Document, *web.Response) {
 	slug := r.PathValue("map")
 	svc := services.From(r)
-	path, err := svc.MapPath(slug)
+	path, err := svc.ResolveMapPath(r, slug)
 	if err != nil {
-		return nil, web.Abort(http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, web.Abort(http.StatusNotFound)
+		}
+		return nil, web.Fail(err)
 	}
 	doc, err := document.Open(path)
 	if err != nil {

@@ -1,5 +1,14 @@
 import { Head, router } from '@inertiajs/react'
-import { ArrowDownTrayIcon, ArrowUpTrayIcon, MapIcon, PlusIcon, TrashIcon } from '@heroicons/react/20/solid'
+import {
+  ArrowDownTrayIcon,
+  ArrowRightStartOnRectangleIcon,
+  ArrowUpTrayIcon,
+  CloudIcon,
+  MapIcon,
+  PlusIcon,
+  TrashIcon,
+  UserCircleIcon,
+} from '@heroicons/react/20/solid'
 import { type ChangeEvent, useRef, useState } from 'react'
 import { NewMapDialog } from '../../components/NewMapDialog'
 import { Badge } from '../../components/ui/badge'
@@ -8,11 +17,16 @@ import { Divider } from '../../components/ui/divider'
 import { Heading, Subheading } from '../../components/ui/heading'
 import { Link } from '../../components/ui/link'
 import { Text } from '../../components/ui/text'
-import type { MapSummary } from '../../types/map'
+import type { AuthUser, MapSummary } from '../../types/map'
 
 interface IndexProps {
   maps: MapSummary[]
   hosted?: boolean
+  accounts?: boolean
+  cloudDisk?: string
+  auth?: {
+    user: AuthUser | null
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -21,17 +35,24 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
-export default function Index({ maps, hosted = false }: IndexProps) {
+export default function Index({ maps, hosted = false, accounts = false, cloudDisk, auth }: IndexProps) {
   const [newMapOpen, setNewMapOpen] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const user = auth?.user ?? null
+  const showAccountControls = hosted || accounts || user !== null
 
   function handleDelete(slug: string, name: string) {
     if (!window.confirm(`Delete "${name}" (${slug}.ottomap)? This cannot be undone.`)) {
       return
     }
     router.delete(`/maps/${slug}`)
+  }
+
+  function handleLogout() {
+    router.post('/logout')
   }
 
   function handleUploadChange(e: ChangeEvent<HTMLInputElement>) {
@@ -92,6 +113,32 @@ export default function Index({ maps, hosted = false }: IndexProps) {
               <PlusIcon className="size-4" />
               New Map
             </Button>
+
+            {showAccountControls && (
+              <div className="ml-2 flex items-center gap-2 border-l border-zinc-200 pl-3 dark:border-zinc-800">
+                {user ? (
+                  <>
+                    <div className="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300">
+                      <UserCircleIcon className="size-4 text-zinc-400" />
+                      <span className="max-w-36 truncate font-medium">{user.name}</span>
+                    </div>
+                    <Button plain onClick={handleLogout} title="Sign out">
+                      <ArrowRightStartOnRectangleIcon className="size-4" />
+                      Sign out
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button plain href="/login">
+                      Sign in
+                    </Button>
+                    <Button outline href="/register">
+                      Create account
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </header>
@@ -104,7 +151,15 @@ export default function Index({ maps, hosted = false }: IndexProps) {
         )}
 
         <div className="flex items-baseline justify-between">
-          <Subheading>{hosted ? 'Workspace Maps' : 'Local Maps'}</Subheading>
+          <div className="flex items-center gap-2">
+            <Subheading>{user ? 'Cloud Library' : hosted ? 'Workspace Maps' : 'Local Maps'}</Subheading>
+            {user && (
+              <Badge color="sky">
+                <CloudIcon className="size-3.5" />
+                {cloudDisk === 's3' ? 'S3 Cloud' : 'Cloud Storage'}
+              </Badge>
+            )}
+          </div>
           <Text className="text-xs">
             {maps.length} {maps.length === 1 ? 'document' : 'documents'}
           </Text>
@@ -115,7 +170,7 @@ export default function Index({ maps, hosted = false }: IndexProps) {
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-300 bg-white px-6 py-16 text-center dark:border-zinc-800 dark:bg-zinc-900/50">
             <MapIcon className="size-10 text-zinc-400" />
             <Heading level={2} className="mt-4 text-base">
-              No maps yet
+              {user ? 'Your cloud library is empty' : 'No maps yet'}
             </Heading>
             <Text className="mt-1 max-w-md">
               Create your first <code className="font-mono text-xs">.ottomap</code> SQLite world document or upload an
@@ -147,7 +202,10 @@ export default function Index({ maps, hosted = false }: IndexProps) {
                     >
                       {m.name}
                     </Link>
-                    <Badge color="zinc">{m.orientation === 'flat' ? 'Flat' : 'Pointy'}</Badge>
+                    <div className="flex items-center gap-1">
+                      {m.storage_disk && <Badge color="sky">Cloud</Badge>}
+                      <Badge color="zinc">{m.orientation === 'flat' ? 'Flat' : 'Pointy'}</Badge>
+                    </div>
                   </div>
 
                   <p className="mt-1 font-mono text-xs text-zinc-500">{m.slug}.ottomap</p>

@@ -10,6 +10,7 @@ import (
 	"go.laravel.com/web"
 
 	"app/jobs"
+	"app/models"
 	"app/pkg/climate"
 	"app/pkg/document"
 	"app/services"
@@ -29,9 +30,12 @@ func Store(r *web.Request) *web.Response {
 	}
 
 	slug := r.PathValue("map")
-	path, err := services.From(r).MapPath(slug)
+	path, err := services.From(r).ResolveMapPath(r, slug)
 	if err != nil {
-		return web.Abort(http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
 	}
 
 	doc, err := document.Open(path)
@@ -55,9 +59,15 @@ func Store(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	var userID int64
+	if user := models.CurrentUser(r); user != nil {
+		userID = user.ID
+	}
+
 	if _, err := queue.Dispatch(r, jobs.RunClimate{
 		JobID:   jobID,
 		MapSlug: slug,
+		UserID:  userID,
 		Options: opts,
 	}); err != nil {
 		return web.Fail(err)

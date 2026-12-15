@@ -11,6 +11,7 @@ import (
 
 	"go.laravel.com/web"
 
+	"app/actions"
 	"app/pkg/document"
 	"app/services"
 )
@@ -31,9 +32,12 @@ func Index(r *web.Request) *web.Response {
 	}
 
 	svc := services.From(r)
-	path, err := svc.MapPath(slug)
+	path, err := svc.ResolveMapPath(r, slug)
 	if err != nil {
-		return web.Abort(http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
 	}
 
 	doc, err := document.Open(path)
@@ -63,9 +67,12 @@ func Update(r *web.Request) *web.Response {
 	}
 
 	svc := services.From(r)
-	path, err := svc.MapPath(slug)
+	path, err := svc.ResolveMapPath(r, slug)
 	if err != nil {
-		return web.Abort(http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return web.Abort(http.StatusNotFound)
+		}
+		return web.Fail(err)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
@@ -88,6 +95,11 @@ func Update(r *web.Request) *web.Response {
 	defer doc.Close()
 
 	if err := doc.WriteChunks(list); err != nil {
+		return web.Fail(err)
+	}
+	_ = doc.Close()
+
+	if _, err := actions.SyncCloudMap(r, slug); err != nil {
 		return web.Fail(err)
 	}
 

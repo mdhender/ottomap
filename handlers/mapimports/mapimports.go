@@ -9,6 +9,8 @@ import (
 
 	"go.laravel.com/web"
 
+	"app/actions"
+	"app/models"
 	"app/pkg/document"
 	"app/services"
 )
@@ -62,9 +64,19 @@ func Store(r *web.Request) *web.Response {
 		return web.Abortf(http.StatusUnprocessableEntity, "Uploaded file is not a valid .ottomap document.")
 	}
 
+	fallbackName := strings.TrimSuffix(filepath.Base(form.File.Name), filepath.Ext(form.File.Name))
+	if user := models.CurrentUser(r); user != nil {
+		record, err := actions.ImportCloudMap(r, user, doc, fallbackName)
+		_ = doc.Close()
+		if err != nil {
+			return web.Fail(err)
+		}
+		return web.RedirectRoute("maps.show", "map", record.Slug)
+	}
+
 	name := strings.TrimSpace(doc.Meta().Name)
 	if name == "" {
-		name = strings.TrimSuffix(filepath.Base(form.File.Name), filepath.Ext(form.File.Name))
+		name = fallbackName
 	}
 
 	slug, destPath, err := svc.AllocateSlug(name)

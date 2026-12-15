@@ -9,6 +9,7 @@ import (
 	"app/handlers/categories"
 	"app/handlers/chunks"
 	"app/handlers/climates"
+	"app/handlers/cloudsyncs"
 	"app/handlers/compactions"
 	"app/handlers/edges"
 	"app/handlers/elevations"
@@ -66,6 +67,7 @@ func API(route *routing.Router, cfg *config.Config) {
 	route.Delete("/maps/{map}/symbols/{symbol}", symbols.Destroy)
 
 	route.Post("/maps/{map}/compact", compactions.Store)
+	route.Post("/maps/{map}/cloud-sync", cloudsyncs.Store)
 	route.Post("/maps/{map}/elevations", elevations.Store)
 	route.Post("/maps/{map}/hillshades", hillshades.Store)
 	route.Post("/maps/{map}/hydrology", hydrologies.Store)

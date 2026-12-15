@@ -10,6 +10,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/inertia"
+	"go.laravel.com/middleware"
 	"go.laravel.com/web"
 
 	"app/commands"
@@ -44,9 +45,18 @@ func Options() laravel.Options {
 			m.Web.Append(auth.Session[models.User]{})
 
 			m.Web.Append(inertia.Middleware{
-				Share:     share,
-				ErrorPage: "Error",
+				Share:          share,
+				ErrorPage:      "Error",
+				EncryptHistory: true,
 			})
+
+			for _, mw := range m.Web {
+				switch mw.(type) {
+				case middleware.EncryptCookies, middleware.StartSession:
+					m.API.Append(mw)
+				}
+			}
+			m.API.Append(auth.Session[models.User]{})
 		},
 		Views: resources.Views,
 
@@ -65,9 +75,15 @@ func Options() laravel.Options {
 }
 
 func share(r *web.Request) (inertia.Props, error) {
+	svc := services.From(r)
 	return inertia.Props{
-		"name":   config.From(r).App.Name,
-		"status": r.Session().Get("status"),
-		"hosted": services.From(r).Hosted,
+		"name":      config.From(r).App.Name,
+		"status":    r.Session().Get("status"),
+		"hosted":    svc.Hosted,
+		"accounts":  svc.Accounts,
+		"cloudDisk": svc.DiskName(r),
+		"auth": map[string]any{
+			"user": models.CurrentUser(r),
+		},
 	}, nil
 }

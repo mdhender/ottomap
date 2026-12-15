@@ -4,8 +4,12 @@ import (
 	"context"
 	"time"
 
+	"go.laravel.com/auth"
+	"go.laravel.com/model"
 	"go.laravel.com/queue"
 
+	"app/actions"
+	"app/models"
 	"app/pkg/document"
 	"app/pkg/hydrology"
 	"app/services"
@@ -14,6 +18,7 @@ import (
 type RunHydrology struct {
 	JobID   string
 	MapSlug string
+	UserID  int64
 	Options hydrology.Options
 }
 
@@ -39,32 +44,45 @@ func (j RunHydrology) Handle(ctx context.Context) error {
 	st.Status = "running"
 	_ = SaveSimulationStatus(ctx, st)
 
-	path, err := services.From(ctx).MapPath(j.MapSlug)
-	if err != nil {
+	fail := func(err error) error {
 		st.Status = "failed"
 		st.Error = err.Error()
 		st.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		_ = SaveSimulationStatus(ctx, st)
 		return err
+	}
+
+	var path string
+	var err error
+	if j.UserID != 0 {
+		user, uErr := model.Find[models.User](ctx, j.UserID)
+		if uErr != nil {
+			return fail(uErr)
+		}
+		ctx = auth.WithUser(ctx, &user)
+		path, err = services.From(ctx).ResolveMapPath(ctx, j.MapSlug)
+	} else {
+		path, err = services.From(ctx).MapPath(j.MapSlug)
+	}
+	if err != nil {
+		return fail(err)
 	}
 
 	doc, err := document.Open(path)
 	if err != nil {
-		st.Status = "failed"
-		st.Error = err.Error()
-		st.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		_ = SaveSimulationStatus(ctx, st)
-		return err
+		return fail(err)
 	}
-	defer doc.Close()
 
 	res, err := hydrology.Compute(doc, j.Options)
+	_ = doc.Close()
 	if err != nil {
-		st.Status = "failed"
-		st.Error = err.Error()
-		st.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		_ = SaveSimulationStatus(ctx, st)
-		return err
+		return fail(err)
+	}
+
+	if j.UserID != 0 {
+		if _, err := actions.SyncCloudMap(ctx, j.MapSlug); err != nil {
+			return fail(err)
+		}
 	}
 
 	st.Status = "completed"

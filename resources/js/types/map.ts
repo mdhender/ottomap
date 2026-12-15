@@ -5,6 +5,12 @@ export type LayerKind = 'data' | 'derived' | 'presentation'
 export type StorageType = 'float32' | 'int16' | 'uint16' | 'uint32' | 'uint8' | 'composition' | 'vector'
 export type CategoryDomain = 'terrestrial' | 'marine' | 'inland_water' | 'any'
 
+export interface AuthUser {
+  id: number
+  name: string
+  email: string
+}
+
 export interface MapSummary {
   slug: string
   name: string
@@ -17,6 +23,8 @@ export interface MapSummary {
   wrap_y: boolean
   file_bytes: number
   updated_at: string
+  storage_disk?: string
+  synced_at?: string
 }
 
 export interface MapMeta {
