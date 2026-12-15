@@ -67,7 +67,11 @@ export function NewMapDialog({ open, onClose }: NewMapDialogProps) {
               <Field>
                 <Label>Map name</Label>
                 <Input
-                  name="name"
+                  name="map_title"
+                  autoComplete="off"
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-bwignore="true"
                   value={data.name}
                   onChange={(e) => setData('name', e.target.value)}
                   placeholder="Kingdom of Marajanda"
